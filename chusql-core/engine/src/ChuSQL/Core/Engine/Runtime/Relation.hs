@@ -1,9 +1,11 @@
 module ChuSQL.Core.Engine.Runtime.Relation (bindOptimizedRelOp, bindRelOpIdentities, bindRelOpColumns, bindWriteIdentities, bindWriteColumns, bindSlots, columnLayout, resolveColumnSlot, orderRow) where
 
+import ChuSQL.Core.Engine.Algebra.Columns (columnLayout, resolveColumnIdentity, resolveColumnSlot)
 import ChuSQL.Core.Engine.Algebra.Op
 import ChuSQL.Core.Engine.Algebra.Optimize (optimize)
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Model (Database, Row, lookupTable, tableCols)
+import Data.List (isPrefixOf, nubBy)
 
 -- 按关系或写语句的输入布局绑定列槽位，并排列存储返回行。
 
@@ -81,7 +83,8 @@ bindRelOpWith bindExpression db outer = bind []
                 <*> pure query
         Project columns child -> do
             let names = if columns == ["*"] then relOpCols db child else columns
-            items <- mapM (itemIn (path ++ [0]) child) [(name, Col name) | name <- names]
+                expressions = if columns == ["*"] then [ColumnSlot slot name | (slot, name) <- zip [0 ..] names] else map Col names
+            items <- mapM (itemIn (path ++ [0]) child) (zip names expressions)
             Compute items <$> bind (inputPath path op) child
         Distinct child -> Distinct <$> bind (inputPath path op) child
         Sort ordering child -> bind path (BoundSort [(Col name, direction) | (name, direction) <- ordering] child)
@@ -110,18 +113,6 @@ bindSlots columns outer expression = bindColumns False columns outer expression 
 bindColumns :: Bool -> [String] -> [String] -> Expr -> Either String Expr
 bindColumns lower columns = bindLayoutSlots lower (columnLayout columns)
 
--- | 按单行原始列序号分配身份
-columnLayout :: [String] -> [(ColumnId, String)]
-columnLayout columns = [(ColumnId (SourceId []) slot, name) | (slot, name) <- zip [0 ..] columns]
-
--- | 只按指定布局的身份解析位置和显示名
-resolveColumnSlot :: [(ColumnId, String)] -> ColumnId -> String -> Either String (Int, String)
-resolveColumnSlot layout cid name =
-    let matches = [(slot, key) | (slot, (identity, key)) <- zip [0 ..] layout, identity == cid]
-     in case filter ((== name) . snd) matches ++ matches of
-            match : _ -> Right match
-            [] -> Left ("unknown column identity: " ++ name)
-
 -- | 按布局解析列身份，按需降为执行槽位
 bindLayoutSlots :: Bool -> [(ColumnId, String)] -> [String] -> Expr -> Either String Expr
 bindLayoutSlots lower layout outer expression = case expression of
@@ -131,9 +122,11 @@ bindLayoutSlots lower layout outer expression = case expression of
     OuterColumnRef cid name -> do
         (slot, key) <- resolveColumnSlot outerLayout cid name
         Right (if lower then OuterColumnSlot (length columns) slot key else OuterColumnRef cid key)
-    Col name -> case slots columns name of
-        slot : _ -> bind (ColumnRef (fst (layout !! slot)) name)
-        [] -> outerReference name
+    Col name -> case resolveColumnIdentity layout name of
+        Right (cid, key) -> bind (ColumnRef cid key)
+        Left err
+            | "ambiguous column:" `isPrefixOf` err -> Left err
+            | otherwise -> outerReference name
     ColumnSlot slot name -> do
         position <- rebindSlot columns slot name "unknown local column: "
         if lower
@@ -196,9 +189,11 @@ bindLayoutSlots lower layout outer expression = case expression of
             [] -> Left (missing ++ name)
             _ -> Left ("ambiguous bound column: " ++ name)
     -- \| 在外层布局绑定并保留作用域
-    outerReference name = case slots outer name of
-        slot : _ -> Right (outerColumn slot name)
-        [] -> Left ("unknown column: " ++ name)
+    outerReference name = do
+        (cid, key) <- resolveColumnIdentity (nubBy sameName outerLayout) name
+        bind (OuterColumnRef cid key)
+    -- \| 重复转发的外层名称保留最近位置
+    sameName (_, left) (_, right) = left == right
     -- \| 将子查询自由变量绑定到父输入布局
     bindSubquery query = do
         references <- case query of

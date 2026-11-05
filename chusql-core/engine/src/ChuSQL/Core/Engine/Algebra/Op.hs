@@ -1,5 +1,6 @@
 module ChuSQL.Core.Engine.Algebra.Op (RelOp (..), SemiKind (..), relOpCols, relOpLayout, hasBoundPlanColumns, renderPlan) where
 
+import ChuSQL.Core.Engine.Algebra.Columns (resolveColumnIdentity)
 import ChuSQL.Core.Engine.Algebra.Expr (hasBoundColumns)
 import ChuSQL.Core.Engine.Syntax.AST (ColumnId (..), Expr (..), JoinKind (..), SortDir, SourceId (..), Statement)
 import ChuSQL.Core.Model
@@ -93,9 +94,9 @@ relOpLayout db path op = case op of
         input = childLayout child
         -- \| 从输入布局提取直接引用的身份
         reference slot expression = case expression of
-            Col name -> case [cid | (cid, key) <- input, key == name] of
-                cid : _ -> cid
-                [] -> identity slot
+            Col name -> case resolveColumnIdentity input name of
+                Right (cid, _) -> cid
+                Left _ -> identity slot
             ColumnRef cid _ -> cid
             ColumnSlot position name -> case drop position input of
                 (cid, key) : _ | position >= 0, key == name -> cid

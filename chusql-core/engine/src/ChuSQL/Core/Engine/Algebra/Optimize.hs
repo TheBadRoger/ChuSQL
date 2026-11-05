@@ -1,20 +1,18 @@
 module ChuSQL.Core.Engine.Algebra.Optimize (optimize, pushProject) where
 
+import ChuSQL.Core.Engine.Algebra.Columns (columnLayout, columnsWithin, requiredColumns, resolveColumnIdentity)
 import ChuSQL.Core.Engine.Algebra.Cost (indexCheaper, pointRows, rangeRows, tableMetaOf)
 import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, evalExpr, hasDivision)
 import ChuSQL.Core.Engine.Algebra.JoinOrder (reorderJoins)
-import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), SemiKind (..), hasBoundPlanColumns, relOpCols)
+import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), SemiKind (..), hasBoundPlanColumns, relOpCols, relOpLayout)
 import ChuSQL.Core.Engine.Algebra.Planner (translate)
-import ChuSQL.Core.Engine.Syntax.AST (Expr (..), FromClause (..), JoinKind (..), Statement (..), Subquery (..))
+import ChuSQL.Core.Engine.Syntax.AST (ColumnId, Expr (..), FromClause (..), JoinKind (..), Statement (..), Subquery (..))
 import ChuSQL.Core.Model
+import Control.Monad (guard)
 import Data.List (nub)
+import Data.Maybe (fromMaybe)
 
 -- 查询优化：谓词下推、投影下推、常量折叠、扫描方式与连接顺序选择。
-
--- | need 是否都在 have 里
-isSubsetOf :: [String] -> [String] -> Bool
-isSubsetOf _ ["*"] = True
-isSubsetOf need have = all (`elem` have) need
 
 -- | 把 AND 链拆成清单
 splitConj :: Expr -> [Expr]
@@ -27,12 +25,12 @@ combineConj [] = Nothing
 combineConj (e : es) = Just (foldl And e es)
 
 -- | 条件按列归属分两边
-partitionPred :: [String] -> [Expr] -> ([Expr], [Expr])
-partitionPred have = foldr pick ([], [])
+partitionPred :: [(ColumnId, String)] -> [ColumnId] -> [Expr] -> ([Expr], [Expr])
+partitionPred layout have = foldr pick ([], [])
   where
     -- \| 按列归属收到左边或右边
     pick e (yes, no)
-        | colsInExpr e `isSubsetOf` have = (e : yes, no)
+        | columnsWithin layout have (colsInExpr e) = (e : yes, no)
         | otherwise = (yes, e : no)
 
 -- | 依次套上若干 Filter
@@ -43,10 +41,11 @@ applyFilters es op = foldl (flip Filter) op es
 pushJoin :: Database -> Expr -> RelOp -> RelOp -> Expr -> RelOp
 pushJoin db p l r c =
     let preds = splitConj p
-        lCols = relOpCols db l
-        rCols = relOpCols db r
-        (lPs, rest1) = partitionPred lCols preds
-        (rPs, bothPs) = partitionPred rCols rest1
+        lCols = relOpLayout db [0] l
+        rCols = relOpLayout db [1] r
+        layout = lCols ++ rCols
+        (lPs, rest1) = partitionPred layout (map fst lCols) preds
+        (rPs, bothPs) = partitionPred layout (map fst rCols) rest1
         l' = applyFilters lPs l
         r' = applyFilters rPs r
         joined = Join InnerJoin l' r' c
@@ -57,7 +56,9 @@ pushJoin db p l r c =
 -- | Filter 压在左连接上时只下推纯左表的谓词
 pushLeftJoin :: Database -> Expr -> RelOp -> RelOp -> Expr -> RelOp
 pushLeftJoin db p l r c =
-    let (lPs, rest) = partitionPred (relOpCols db l) (splitConj p)
+    let left = relOpLayout db [0] l
+        layout = left ++ relOpLayout db [1] r
+        (lPs, rest) = partitionPred layout (map fst left) (splitConj p)
         joined = Join LeftJoin (applyFilters lPs l) r c
      in case combineConj rest of
             Nothing -> joined
@@ -92,8 +93,11 @@ needsAll = elem allColumns
 pushProjectLeaf :: Database -> [String] -> RelOp -> RelOp
 pushProjectLeaf db need leaf
     | needsAll need = leaf
-    | all (`elem` need) (relOpCols db leaf) = leaf
-    | otherwise = Project need leaf
+    | otherwise = case requiredColumns layout layout need of
+        Just columns | not (all (`elem` columns) (relOpCols db leaf)) -> Project columns leaf
+        _ -> leaf
+  where
+    layout = relOpLayout db [] leaf
 
 -- | 仅对未绑定计划执行投影下推
 pushProject :: Database -> [String] -> RelOp -> RelOp
@@ -128,24 +132,27 @@ pushProjectUnbound db need (Join kind l r c)
     | needsAll need = Join kind (pushProjectUnbound db need l) (pushProjectUnbound db need r) c
     | otherwise =
         let tot = need ++ colsInExpr c
-            lCols = relOpCols db l
-            rCols = relOpCols db r
-            lNeed = if needsAll lCols then ["*"] else [x | x <- tot, x `elem` lCols]
-            rNeed = if needsAll rCols then ["*"] else [x | x <- tot, x `elem` rCols]
+            lCols = relOpLayout db [0] l
+            rCols = relOpLayout db [1] r
+            layout = lCols ++ rCols
+            lNeed = fromMaybe ["*"] (requiredColumns layout lCols tot)
+            rNeed = fromMaybe ["*"] (requiredColumns layout rCols tot)
          in Join kind (pushProjectUnbound db lNeed l) (pushProjectUnbound db rNeed r) c
 pushProjectUnbound db need leaf@(Scan a t _)
     | needsAll need = leaf
     | all (`elem` need) (relOpCols db leaf) = leaf
-    | otherwise = Scan a t (Just (nub [column | requested <- need, let column = physicalColumn requested, column `elem` available]))
+    | otherwise = case requiredColumns layout physical need of
+        Just columns -> Scan a t (Just (nub columns))
+        Nothing -> leaf
   where
-    available = map (unqualify a) (relOpCols db (Scan a t Nothing))
-    -- \| 把扫描限定列换成存储物理列名
-    physicalColumn column = unqualify (Just (deriveQualifier a t)) (unqualify a column)
+    layout = relOpLayout db [] (Scan a t Nothing)
+    physical = [(cid, unqualify a name) | (cid, name) <- layout]
 pushProjectUnbound db need (Derived a x)
     | needsAll need || all (`elem` wanted) (relOpCols db x) = Derived a (pushProjectUnbound db ["*"] x)
     | otherwise = Derived a (Project wanted (pushProjectUnbound db wanted x))
   where
-    wanted = nub (map (unqualify a) need)
+    layout = relOpLayout db [] (Derived a x)
+    wanted = nub (maybe (relOpCols db x) (map (unqualify a)) (requiredColumns layout layout need))
 pushProjectUnbound db need leaf@(Lookup{}) = pushProjectLeaf db need leaf
 pushProjectUnbound db need leaf@(Range{}) = pushProjectLeaf db need leaf
 
@@ -212,11 +219,11 @@ semiJoin db (ExistsSub query negated) source
     , all (localProjection columns . snd) items
     , Just column <- localKey columns reference a b
     , let physical = if reference `elem` relOpCols db source then reference else reverse (takeWhile (/= '.') (reverse reference))
-    , physical `elem` relOpCols db source =
+    , Right (_, key) <- resolveColumnIdentity (relOpLayout db [] source) physical =
         Just
             ( SemiJoin
                 (if negated then NonMatching else Matching)
-                (Col physical)
+                (Col key)
                 (Col "$semikey")
                 source
                 (Compute (items ++ [("$semikey", Col column)]) scan)
@@ -237,74 +244,76 @@ safeKey _ = False
 
 -- | 投影仅保留当前来源的普通列
 localProjection :: [String] -> Expr -> Bool
-localProjection columns (Col column) = column `elem` columns
+localProjection columns (Col column) = columnsWithin layout (map fst layout) [column]
+  where
+    layout = columnLayout columns
 localProjection _ expression = safeKey expression && null (colsInExpr expression)
 
 -- | 提取与唯一外层引用比较的本地列
 localKey :: [String] -> String -> String -> String -> Maybe String
 localKey columns reference a b
-    | a == reference, b `elem` columns, b /= reference = Just b
-    | b == reference, a `elem` columns, a /= reference = Just a
+    | a == reference, Right (_, key) <- resolveColumnIdentity layout b, b /= reference = Just key
+    | b == reference, Right (_, key) <- resolveColumnIdentity layout a, a /= reference = Just key
     | otherwise = Nothing
+  where
+    layout = columnLayout columns
+
+-- | 解析扫描列身份后选择点查或范围扫描
+scanAccess :: Database -> Maybe String -> String -> Expr -> Maybe RelOp
+scanAccess db alias table predicate = case predicate of
+    Eq (Col name) literal -> do
+        (_, column) <- scanColumn name
+        value <- pointValue literal
+        guard (worthLookup db table column)
+        Just (Lookup alias table column value)
+    _ -> do
+        (_, column, lower, upper) <- bounds predicate
+        guard (worthRange db table column lower upper)
+        Just (Range alias table column lower upper)
+  where
+    layout = relOpLayout db [] (Scan alias table Nothing)
+    -- \| 名称先唯一解析，再取得物理列名
+    scanColumn name = case resolveColumnIdentity layout name of
+        Right (cid, key) -> Just (cid, unqualify alias key)
+        Left _ -> Nothing
+    -- \| 保留现有点查支持的常量类别
+    pointValue (LitInt value) = Just (VInt value)
+    pointValue (LitStr value) = Just (VStr value)
+    pointValue literal@EnumLiteral{} = either (const Nothing) Just (evalExpr literal [])
+    pointValue _ = Nothing
+    -- \| 两个边界须属于同列且使用同类值
+    bounds (And left right) = do
+        (cid, column, Just lower, Nothing) <- rangeAtom left
+        (other, _, Nothing, Just upper) <- rangeAtom right
+        guard (cid == other && sameKind (fst lower) (fst upper))
+        Just (cid, column, Just lower, Just upper)
+    bounds expression = rangeAtom expression
+    -- \| 提取单个开闭区间边界
+    rangeAtom (Gt (Col name) value) = bound name value False True
+    rangeAtom (GtE (Col name) value) = bound name value True True
+    rangeAtom (Lt (Col name) value) = bound name value False False
+    rangeAtom (LtE (Col name) value) = bound name value True False
+    rangeAtom _ = Nothing
+    -- \| 范围扫描仅接受整数或文本常量
+    bound name literal inclusive lower = do
+        (cid, column) <- scanColumn name
+        value <- case literal of
+            LitInt number -> Just (VInt number)
+            LitStr string -> Just (VStr string)
+            _ -> Nothing
+        let edge = Just (value, inclusive)
+        Just (cid, column, if lower then edge else Nothing, if lower then Nothing else edge)
+    -- \| 防止未检查的异类常量被合并
+    sameKind VInt{} VInt{} = True
+    sameKind VStr{} VStr{} = True
+    sameKind _ _ = False
 
 -- | 单节点重写
 rewriteNode :: Database -> RelOp -> RelOp
 rewriteNode db (Filter expression source)
     | Just joined <- semiJoin db expression source = joined
-rewriteNode db (Filter (Eq (Col k) literal@EnumLiteral{}) (Scan mAlias t Nothing))
-    | Right value <- evalExpr literal [], worthLookup db t (unqualify mAlias k) = Lookup mAlias t (unqualify mAlias k) value
-rewriteNode db (Filter (Eq (Col k) (LitInt v)) (Scan mAlias t Nothing))
-    | worthLookup db t (unqualify mAlias k) = Lookup mAlias t (unqualify mAlias k) (VInt v)
-rewriteNode db (Filter (Eq (Col k) (LitStr v)) (Scan mAlias t Nothing))
-    | worthLookup db t (unqualify mAlias k) = Lookup mAlias t (unqualify mAlias k) (VStr v)
-rewriteNode db (Filter (And (Gt (Col k1) (LitInt lo)) (Lt (Col k2) (LitInt hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VInt lo, False)) (Just (VInt hi, False)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VInt lo, False)) (Just (VInt hi, False))
-rewriteNode db (Filter (And (Gt (Col k1) (LitStr lo)) (Lt (Col k2) (LitStr hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VStr lo, False)) (Just (VStr hi, False)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VStr lo, False)) (Just (VStr hi, False))
-rewriteNode db (Filter (Gt (Col k) (LitInt v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) (Just (VInt v, False)) Nothing =
-        Range mAlias t (unqualify mAlias k) (Just (VInt v, False)) Nothing
-rewriteNode db (Filter (Gt (Col k) (LitStr v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) (Just (VStr v, False)) Nothing =
-        Range mAlias t (unqualify mAlias k) (Just (VStr v, False)) Nothing
-rewriteNode db (Filter (Lt (Col k) (LitInt v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) Nothing (Just (VInt v, False)) =
-        Range mAlias t (unqualify mAlias k) Nothing (Just (VInt v, False))
-rewriteNode db (Filter (Lt (Col k) (LitStr v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) Nothing (Just (VStr v, False)) =
-        Range mAlias t (unqualify mAlias k) Nothing (Just (VStr v, False))
-rewriteNode db (Filter (And (GtE (Col k1) (LitInt lo)) (LtE (Col k2) (LitInt hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VInt lo, True)) (Just (VInt hi, True)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VInt lo, True)) (Just (VInt hi, True))
-rewriteNode db (Filter (And (GtE (Col k1) (LitInt lo)) (Lt (Col k2) (LitInt hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VInt lo, True)) (Just (VInt hi, False)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VInt lo, True)) (Just (VInt hi, False))
-rewriteNode db (Filter (And (Gt (Col k1) (LitInt lo)) (LtE (Col k2) (LitInt hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VInt lo, False)) (Just (VInt hi, True)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VInt lo, False)) (Just (VInt hi, True))
-rewriteNode db (Filter (And (GtE (Col k1) (LitStr lo)) (LtE (Col k2) (LitStr hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VStr lo, True)) (Just (VStr hi, True)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VStr lo, True)) (Just (VStr hi, True))
-rewriteNode db (Filter (And (GtE (Col k1) (LitStr lo)) (Lt (Col k2) (LitStr hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VStr lo, True)) (Just (VStr hi, False)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VStr lo, True)) (Just (VStr hi, False))
-rewriteNode db (Filter (And (Gt (Col k1) (LitStr lo)) (LtE (Col k2) (LitStr hi))) (Scan mAlias t Nothing))
-    | k1 == k2 && worthRange db t (unqualify mAlias k1) (Just (VStr lo, False)) (Just (VStr hi, True)) =
-        Range mAlias t (unqualify mAlias k1) (Just (VStr lo, False)) (Just (VStr hi, True))
-rewriteNode db (Filter (GtE (Col k) (LitInt v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) (Just (VInt v, True)) Nothing =
-        Range mAlias t (unqualify mAlias k) (Just (VInt v, True)) Nothing
-rewriteNode db (Filter (GtE (Col k) (LitStr v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) (Just (VStr v, True)) Nothing =
-        Range mAlias t (unqualify mAlias k) (Just (VStr v, True)) Nothing
-rewriteNode db (Filter (LtE (Col k) (LitInt v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) Nothing (Just (VInt v, True)) =
-        Range mAlias t (unqualify mAlias k) Nothing (Just (VInt v, True))
-rewriteNode db (Filter (LtE (Col k) (LitStr v)) (Scan mAlias t Nothing))
-    | worthRange db t (unqualify mAlias k) Nothing (Just (VStr v, True)) =
-        Range mAlias t (unqualify mAlias k) Nothing (Just (VStr v, True))
+rewriteNode db (Filter predicate (Scan alias table Nothing))
+    | Just access <- scanAccess db alias table predicate = access
 rewriteNode db (Filter p (Join kind l r c))
     | not (hasDivision p || planHasDivision (Join kind l r c)) =
         case kind of

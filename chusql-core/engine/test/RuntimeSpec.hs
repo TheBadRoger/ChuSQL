@@ -9,7 +9,7 @@ import ChuSQL.Core.Engine.Algebra.Sort (sortBoundRows)
 import ChuSQL.Core.Engine.Runtime.Binding
 import ChuSQL.Core.Engine.Runtime.Functions
 import qualified ChuSQL.Core.Engine.Runtime.Query as Query
-import ChuSQL.Core.Engine.Runtime.Relation (bindRelOpColumns, bindRelOpIdentities, bindWriteColumns, bindWriteIdentities)
+import ChuSQL.Core.Engine.Runtime.Relation (bindOptimizedRelOp, bindRelOpColumns, bindRelOpIdentities, bindWriteColumns, bindWriteIdentities)
 import ChuSQL.Core.Engine.Runtime.Types
 import ChuSQL.Core.Engine.Semantic (prepare, prepareRowExpression)
 import ChuSQL.Core.Engine.Storage.Memory (runMemoryStorage)
@@ -841,6 +841,46 @@ spec = do
                 `shouldBe` Right (Rel.Compute [] source)
             bindRelOpColumns [] [] (Rel.Project ["*"] source)
                 `shouldBe` Right (Rel.Compute [("first", ColumnSlot 0 "first"), ("second", ColumnSlot 1 "second")] source)
+        it "keeps wildcard positions while refusing ambiguous named references" $ do
+            let source = Rel.Compute [("id", LitInt 1), ("id", LitInt 9)] Rel.Unit
+                named = Rel.Compute [("value", Col "id")] source
+            (bindRelOpIdentities [] [] (Rel.Project ["*"] source) >>= bindRelOpColumns [] [] >>= evalRelOp [])
+                `shouldBe` Right [[("id", SQL.VInt 1), ("id", SQL.VInt 9)]]
+            bindRelOpColumns [] ["id"] named `shouldBe` Left "ambiguous column: id"
+            bindRelOpColumns [] ["near.id", "far.id"] (Rel.Compute [("value", Col "id")] Rel.Unit)
+                `shouldBe` Left "ambiguous column: id"
+            bindRelOpColumns [] ["id", "id"] (Rel.Compute [("value", Col "id")] Rel.Unit)
+                `shouldBe` Right (Rel.Compute [("value", OuterColumnSlot 0 0 "id")] Rel.Unit)
+        it "does not hide an ambiguous join reference through predicate or projection pushdown" $ do
+            let result = do
+                    db <- sqlCatalog ["CREATE TABLE identity_left (id INT, qty INT)", "CREATE TABLE identity_right (id INT, qty INT)"]
+                    let source = Rel.Join InnerJoin (Rel.Scan Nothing "identity_left" Nothing) (Rel.Scan Nothing "identity_right" Nothing) (LitBool True)
+                        plan = Rel.Filter (Eq (Col "id") (LitInt 1)) source
+                    Right (optimize db plan, plan, pushProject db ["id"] source, source, bindOptimizedRelOp db [] plan)
+            case result of
+                Right (optimized, plan, projected, source, bound) -> do
+                    optimized `shouldBe` plan
+                    projected `shouldBe` source
+                    bound `shouldBe` Left "ambiguous column: id"
+                Left err -> expectationFailure err
+        it "resolves equivalent range names to one scan identity" $ do
+            let result = do
+                    db <- sqlCatalog ["CREATE TABLE identity_ranges (id INT)", "INSERT INTO identity_ranges (id) VALUES (1), (2), (3), (4)"]
+                    let plan = Rel.Filter (And (Gt (Col "id") (LitInt 1)) (LtE (Col "r.id") (LitInt 3))) (Rel.Scan (Just "r") "identity_ranges" Nothing)
+                    optimized <- bindOptimizedRelOp db [] plan
+                    unoptimized <- bindRelOpColumns db [] plan
+                    Right (optimize db plan, evalRelOp db optimized, evalRelOp db unoptimized)
+            result `shouldBe` Right
+                ( Rel.Range (Just "r") "identity_ranges" "id" (Just (SQL.VInt 1, False)) (Just (SQL.VInt 3, True))
+                , Right [[("r.id", SQL.VInt 2)], [("r.id", SQL.VInt 3)]]
+                , Right [[("r.id", SQL.VInt 2)], [("r.id", SQL.VInt 3)]]
+                )
+        it "keeps self-join and renamed derived columns separate through optimization" $ do
+            let result = do
+                    db <- sqlCatalog ["CREATE TABLE identity_pairs (id INT, qty INT)", "INSERT INTO identity_pairs (id, qty) VALUES (1, 10), (2, 20), (3, 30)"]
+                    statement <- parseStatement "SELECT l.id, d.renamed FROM identity_pairs l JOIN (SELECT id AS renamed, qty FROM identity_pairs) d ON l.id < d.renamed WHERE d.qty >= 20 AND l.qty <= 20 ORDER BY l.id, d.renamed"
+                    map (map snd) <$> rowsOf (runStatement db statement)
+            result `shouldBe` Right [[SQL.VInt 1, SQL.VInt 2], [SQL.VInt 1, SQL.VInt 3], [SQL.VInt 2, SQL.VInt 3]]
         it "preserves repeated SQL outputs and correlated projection values" $ do
             let result = do
                     db <-

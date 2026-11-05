@@ -1,11 +1,12 @@
 module ChuSQL.Core.Engine.Algebra.JoinOrder (reorderJoins) where
 
+import ChuSQL.Core.Engine.Algebra.Columns (columnsWithin, resolveColumnIdentity)
 import ChuSQL.Core.Engine.Algebra.Cost (pointRows, rangeRows, selectivityOf, tableMetaOf)
 import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, hasDivision, hasSubquery)
-import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), hasBoundPlanColumns, relOpCols)
-import ChuSQL.Core.Engine.Syntax.AST (Expr (..), JoinKind (..))
+import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), hasBoundPlanColumns, relOpLayout)
+import ChuSQL.Core.Engine.Syntax.AST (ColumnId, Expr (..), JoinKind (..))
 import ChuSQL.Core.Model
-import Data.List (partition)
+import Data.List (foldl', partition)
 import Data.Maybe (fromMaybe)
 
 -- 内连接链顺序优化：按统计估算中间结果，只在行序不可观察处重排。
@@ -84,7 +85,8 @@ scaleRows db p x rows = case p of
     pick k lo hi = case leafSource x of
         Just (alias, t)
             | Just m <- tableMetaOf db t
-            , Just s <- selectivityOf m (unqualify alias k) lo hi ->
+            , Right (_, key) <- resolveColumnIdentity (relOpLayout db [] x) k
+            , Just s <- selectivityOf m (unqualify alias key) lo hi ->
                 max 1 (round (fromIntegral rows * s))
         _ -> quarter
 
@@ -100,9 +102,10 @@ leafSource _ = Nothing
 -- | 某列在叶子统计里的不同值数
 distinctOf :: Database -> RelOp -> String -> Maybe Int
 distinctOf db leaf col = do
+    (_, key) <- either (const Nothing) Just (resolveColumnIdentity (relOpLayout db [] leaf) col)
     (alias, t) <- leafSource leaf
     m <- tableMetaOf db t
-    lookup (unqualify alias col) [(c, n) | (c, n, _) <- metaDistinct m]
+    lookup (unqualify alias key) [(c, n) | (c, n, _) <- metaDistinct m]
 
 -- | 若干叶子里某列最大的不同值数
 distinctOn :: Database -> [RelOp] -> String -> Maybe Int
@@ -116,13 +119,16 @@ keyDistinct db have x conds = case [v | Eq (Col a) (Col b) <- conds, Just v <- [
     (v : _) -> Just v
     [] -> Nothing
   where
-    haveCols = concatMap (relOpCols db) have
-    xCols = relOpCols db x
+    layouts = joinLayouts db (have ++ [x])
+    layout = concat layouts
+    haveCols = map fst (concat (take (length have) layouts))
+    xCols = map fst (concat (drop (length have) layouts))
     -- \| 这一对列是不是两侧之间的等值键
-    pair a b
-        | a `elem` haveCols, b `elem` xCols = bigger (distinctOn db have a) (distinctOf db x b)
-        | b `elem` haveCols, a `elem` xCols = bigger (distinctOn db have b) (distinctOf db x a)
-        | otherwise = Nothing
+    pair a b = case (resolveColumnIdentity layout a, resolveColumnIdentity layout b) of
+        (Right (left, leftKey), Right (right, rightKey))
+            | left `elem` haveCols, right `elem` xCols -> bigger (distinctOn db have leftKey) (distinctOf db x rightKey)
+            | right `elem` haveCols, left `elem` xCols -> bigger (distinctOn db have rightKey) (distinctOf db x leftKey)
+        _ -> Nothing
     -- \| 两个可选统计取大的那个
     bigger (Just a) (Just b) = Just (max a b)
     bigger (Just a) Nothing = Just a
@@ -197,15 +203,23 @@ cheaperOrder db leaves conds
     bestCost = chainCost db best conds
     textCost = chainCost db leaves conds
 
+-- | 为本次候选连接的各输入分配独立来源
+joinLayouts :: Database -> [RelOp] -> [[(ColumnId, String)]]
+joinLayouts db = zipWith (\index -> relOpLayout db [index]) [0 ..]
+
 -- | 按新顺序重建左深链，条件挂到两侧都齐的那一步
 rebuildChain :: Database -> [RelOp] -> [Expr] -> RelOp
-rebuildChain db (l : ls) conds = go (relOpCols db l) l ls conds
+rebuildChain db leaves@(l : ls) conds = go (map fst firstLayout) l (zip ls laterLayouts) conds
   where
+    layouts = joinLayouts db leaves
+    layout = concat layouts
+    firstLayout = concat (take 1 layouts)
+    laterLayouts = drop 1 layouts
     -- \| 逐个接上后面的叶子
     go _ acc [] rest = applyConds rest acc
-    go have acc (x : xs) rest =
-        let have' = have ++ relOpCols db x
-            (now, later) = partition (\c -> colsInExpr c `subsetOf` have') rest
+    go have acc ((x, columns) : xs) rest =
+        let have' = have ++ map fst columns
+            (now, later) = partition (columnsWithin layout have' . colsInExpr) rest
          in go have' (Join InnerJoin acc x (conjOf now)) xs later
     -- \| 若干条件用 AND 串起来
     conjOf [] = LitBool True
@@ -215,7 +229,3 @@ rebuildChain _ [] _ = Unit
 -- | 挂不上去的条件套成 Filter
 applyConds :: [Expr] -> RelOp -> RelOp
 applyConds cs op = foldr Filter op cs
-
--- | 条件的列是不是都在可用列里
-subsetOf :: [String] -> [String] -> Bool
-subsetOf need have = all (`elem` have) need

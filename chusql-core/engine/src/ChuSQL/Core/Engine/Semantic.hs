@@ -2,6 +2,7 @@
 
 module ChuSQL.Core.Engine.Semantic (check, prepare, prepareRowExpression, prepareCheckExpression, prepareDomainCheckExpression, querySchema) where
 
+import ChuSQL.Core.Engine.Algebra.Columns (columnLayout, resolveColumnIdentity, resolveColumnSlot)
 import ChuSQL.Core.Engine.Algebra.Expr (bareColumns, colsInExpr, hasAggregate, hasSubquery)
 import ChuSQL.Core.Engine.Runtime.Functions (FunctionSignature (..), builtinFunctions, functionSignature)
 import ChuSQL.Core.Engine.Runtime.Relation (bindSlots)
@@ -100,10 +101,16 @@ checkColumns place env = mapM_ (\c -> if c == allColumns then Right () else void
 
 -- | 在一层里查一列，报错时带上子句名与可用列
 columnAt :: String -> [(String, Column)] -> String -> Either String (String, Column)
-columnAt place env c = case resolveColumn c env of
-    Right entry -> Right entry
+columnAt place env c = case resolveColumnIdentity layout c of
+    Right (cid, name) -> do
+        (slot, key) <- resolveColumnSlot layout cid name
+        case drop slot env of
+            (_, column) : _ -> Right (key, column)
+            [] -> Left (missingColumn place c env)
     Left err | "ambiguous column:" `isPrefixOf` err -> Left (place ++ ": " ++ err)
     Left _ -> Left (missingColumn place c env)
+  where
+    layout = columnLayout (map fst env)
 
 -- | 聚合不能出现在 WHERE 里
 checkNoAggregate :: String -> Expr -> Either String ()
@@ -125,11 +132,13 @@ checkGrouping env keys items having
             keys
         mapM_ okCol (nub (concatMap (bareColumns . snd) items ++ concatMap bareColumns having))
   where
+    layout = columnLayout (map fst (scopeInner env))
+    keyIdentities = [cid | key <- keys, Right (cid, _) <- [resolveColumnIdentity layout key]]
     -- \| 这一列能不能出现在分组查询里
     okCol c
         | c == allColumns = Left "SELECT: * cannot be selected together with GROUP BY"
-        | c `elem` keys = Right ()
-        | Left _ <- resolveColumn c (scopeInner env) = Right ()
+        | Right (cid, _) <- resolveColumnIdentity layout c, cid `elem` keyIdentities = Right ()
+        | Left _ <- resolveColumnIdentity layout c = Right ()
         | otherwise = Left ("SELECT: column " ++ c ++ " must appear in GROUP BY or be aggregated")
 
 -- | 渲染一个推导类型
@@ -927,7 +936,7 @@ outerRefsOf db outer stmt = do
     Right (nub [c | c <- columns, not (inInner inner c)])
   where
     -- \| 这一列能不能在内层解析到
-    inInner inner c = case resolveColumn c inner of
+    inInner inner c = case resolveColumnIdentity (columnLayout (map fst inner)) c of
         Right _ -> True
         Left _ -> False
 

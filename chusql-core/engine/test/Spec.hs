@@ -17,7 +17,7 @@ import ChuSQL.Core.Engine.Error
 import ChuSQL.Core.Engine.Parallel (poolRun, workerPool)
 import qualified ChuSQL.Core.Engine.Runtime.Query as Bound
 import ChuSQL.Core.Engine.Runtime.Relation (bindOptimizedRelOp, bindRelOpIdentities)
-import ChuSQL.Core.Engine.Semantic (prepare)
+import ChuSQL.Core.Engine.Semantic (check, prepare)
 import ChuSQL.Core.Engine.Storage (IndexResult (..), MonadStorage (..))
 import ChuSQL.Core.Engine.Storage.FFI (closeStorage, maintainStorage, openStorage)
 import ChuSQL.Core.Engine.Storage.IPC (IPCStorage (..), StorageLink (..), closeConnection, defaultEnv, doListTables, envForDatabase, getDatabaseName, localStorageLink, runIPCStorage, sendRawRequest, setDatabaseName, setStorageLink)
@@ -2839,6 +2839,12 @@ main = hspec $ do
                 `shouldBe` Right [[("u.name", VStr "Alice")]]
 
     describe "ChuSQL.Core.Engine.Semantic" $ do
+        it "matches GROUP BY references by identity without mixing self-join sources" $ do
+            (parseStatement "SELECT id, COUNT(*) FROM users u GROUP BY u.id" >>= check testDB)
+                `shouldBe` Right ()
+            (parseStatement "SELECT o.id, COUNT(*) FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.id" >>= check testDB)
+                `shouldSatisfy` either (isInfixOf "must appear in GROUP BY") (const False)
+
         it "rejects an unknown column in WHERE" $ do
             (parseStatement "SELECT name FROM users WHERE nope > 18" >>= runStatement testDB)
                 `shouldSatisfy` isLeft
