@@ -17,6 +17,7 @@ import ChuSQL.Core.Engine.Syntax.AST (ColumnId (..), Expr (..), FromClause (..),
 import ChuSQL.Core.Engine.Syntax.Parser (parseStatement)
 import qualified ChuSQL.Core.Model as SQL
 import ChuSQL.Core.Protocol (TableInfo (..), valueFromJSON, valueToJSON)
+import ChuSQL.Core.Scalar (ScalarType (ScalarUUID))
 import Control.Monad (foldM, when)
 import qualified Data.Aeson as A
 import Data.Aeson.Types (parseEither)
@@ -1090,7 +1091,7 @@ spec = do
                     statement <- parseStatement "SELECT o.id, (SELECT (SELECT id) FROM scope_near n WHERE n.id = o.id + 9) AS nearest FROM scope_far o"
                     map (map snd) <$> rowsOf (runStatement db statement)
             result `shouldBe` Right [[SQL.VInt 1, SQL.VInt 10], [SQL.VInt 2, SQL.VInt 11]]
-        it "keeps enclosing scopes separate when aliases and DOMAIN types overlap" $ withType stringType $ \tid -> do
+        it "keeps enclosing scopes separate when aliases and DOMAIN types overlap" $ do
             let result = do
                     db <-
                         sqlCatalog
@@ -1105,7 +1106,7 @@ spec = do
                     domain <- parseStatement "SELECT (SELECT (SELECT s.value) FROM scope_near s) AS label FROM scope_far s"
                     bound <- Query.bindQuery db domain
                     Right (rows, Query.queryTypes bound)
-            result `shouldBe` Right ([[SQL.VInt 3]], [("label", Query.DomainType "scope_label" (Query.RuntimeType tid))])
+            result `shouldBe` Right ([[SQL.VInt 3]], [("label", SQL.CDomain "scope_label" (SQL.CVarchar 4))])
         it "skips empty or unrelated enclosing scopes and preserves NULL" $ do
             let result = do
                     db <-
@@ -1189,13 +1190,48 @@ spec = do
                     statement <- parseStatement "SELECT length(name) AS size, id + 1 AS next FROM slot_items WHERE id > 0 ORDER BY size"
                     rowsOf (runStatement reordered statement)
             fmap (map (map snd)) result `shouldBe` Right [[SQL.VInt 2, SQL.VInt 3], [SQL.VInt 3, SQL.VInt 2]]
-        it "binds the SQL entry point to output TypeIds" $ withType intType $ \tid -> do
+        it "binds the SQL entry point to the inferred output type" $ do
             let result = parseStatement "SELECT length('abc') AS size" >>= Query.bindQuery []
-            fmap Query.queryTypes result `shouldBe` Right [("size", Query.RuntimeType tid)]
-        it "retains compatibility for existing temporal SQL types" $ do
+            fmap Query.queryTypes result `shouldBe` Right [("size", SQL.CInt)]
+        it "retains the SQL temporal output type" $ do
             let result = parseStatement "SELECT DATE '2026-10-05' AS today" >>= Query.bindQuery []
-            fmap Query.queryTypes result `shouldBe` Right [("today", Query.CompatibilityType SQL.CDate)]
-        it "retains nested DOMAIN identities through derived aliases and DISTINCT" $ withType intType $ \tid -> do
+            fmap Query.queryTypes result `shouldBe` Right [("today", SQL.CDate)]
+        it "preserves all scalar parameters and composite identities for empty results" $ withType (listType intType) $ \tid -> do
+            let result = do
+                    db <- sqlCatalog
+                        [ "CREATE TYPE state AS ENUM ('new', 'done')"
+                        , "CREATE TABLE output_types (small SMALLINT, large BIGINT, fixed CHAR(5), label VARCHAR(12), amount DECIMAL(18,6), single FLOAT, wide DOUBLE, created TIMESTAMP, token UUID, items [Int], status state)"
+                        ]
+                    statement <- parseStatement "SELECT * FROM output_types"
+                    bound <- Query.bindQuery db statement
+                    (rows, _) <- runMemoryStorage (Query.executeQueryM bound) db
+                    values <- rows
+                    Right (Query.queryTypes bound, values)
+            result `shouldBe` Right
+                ( [ ("small", SQL.CSmallInt), ("large", SQL.CBigInt)
+                  , ("fixed", SQL.CChar 5), ("label", SQL.CVarchar 12)
+                  , ("amount", SQL.CDecimal 18 6), ("single", SQL.CFloat), ("wide", SQL.CDouble)
+                  , ("created", SQL.CTimestamp), ("token", SQL.CScalar ScalarUUID)
+                  , ("items", SQL.CRuntime tid), ("status", SQL.CDomain "state" (SQL.CEnum "state" ["new", "done"]))
+                  ]
+                , []
+                )
+        it "keeps duplicate output positions and inferred NULL in one schema" $ do
+            let result = do
+                    statement <- parseStatement "SELECT 1 AS duplicate, 'a' AS duplicate, NULL AS missing"
+                    bound <- Query.bindQuery [] statement
+                    (rows, _) <- runMemoryStorage (Query.executeQueryM bound) []
+                    values <- rows
+                    Right (Query.queryTypes bound, values)
+            result `shouldBe` Right
+                ( [("duplicate", SQL.CInt), ("duplicate", SQL.CStr), ("missing", SQL.CNull)]
+                , [[("duplicate", SQL.VInt 1), ("duplicate", SQL.VStr "a"), ("missing", SQL.VNull)]]
+                )
+        it "validates output type parameters even when no rows are read" $ do
+            let db = [("invalid_output", SQL.Table "invalid_output" [("amount", SQL.plainColumn (SQL.CDecimal 0 0))] [] Nothing Nothing Nothing)]
+            (parseStatement "SELECT amount FROM invalid_output" >>= fmap Query.queryTypes . Query.bindQuery db)
+                `shouldBe` Left "invalid decimal precision or scale"
+        it "retains nested DOMAIN identities through derived aliases and DISTINCT" $ do
             let result = do
                     db <-
                         sqlCatalog
@@ -1213,9 +1249,9 @@ spec = do
                     (
                         [
                             ( "available"
-                            , Query.DomainType
+                            , SQL.CDomain
                                 "stock"
-                                (Query.DomainType "quantity" (Query.RuntimeType tid))
+                                (SQL.CDomain "quantity" SQL.CInt)
                             )
                         ]
                     , [[SQL.VInt 2], [SQL.VNull]]
@@ -1232,10 +1268,10 @@ spec = do
                     Query.queryTypes <$> Query.bindQuery db statement
             result
                 `shouldBe` Right
-                    [ ("created", Query.DomainType "day" (Query.CompatibilityType SQL.CDate))
-                    , ("contents", Query.DomainType "payload" (Query.CompatibilityType SQL.CBlob))
+                    [ ("created", SQL.CDomain "day" SQL.CDate)
+                    , ("contents", SQL.CDomain "payload" SQL.CBlob)
                     ]
-        it "uses base function semantics without labeling function results as DOMAIN" $ withType intType $ \tid -> do
+        it "uses base function semantics without labeling function results as DOMAIN" $ do
             let result = do
                     db <-
                         sqlCatalog
@@ -1247,7 +1283,7 @@ spec = do
                     bound <- Query.bindQuery db statement
                     rows <- rowsOf (runStatement db statement)
                     Right (Query.queryTypes bound, map (map snd) rows)
-            result `shouldBe` Right ([("size", Query.RuntimeType tid)], [[SQL.VInt 3]])
+            result `shouldBe` Right ([("size", SQL.CInt)], [[SQL.VInt 3]])
         it "sorts composites with their registered ordering" $ withType (listType intType) $ \tid ->
             sql "SELECT LIST<Int>(1) AS xs ORDER BY xs" `shouldBe` Right [[SQL.VRuntime tid (RList [RInt 1])]]
         it "computes composite extrema with their registered ordering" $ withType (listType intType) $ \tid ->

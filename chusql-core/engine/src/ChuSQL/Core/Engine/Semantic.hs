@@ -33,7 +33,13 @@ prefixColumns mAlias cols = [(prefix ++ c, ty) | (c, ty) <- cols]
 querySchema :: Database -> Statement -> Either String [(String, Column)]
 querySchema db statement = do
     columns <- inferSubqueryOutput db (Scope [] []) (Subquery statement [])
-    Right [(name, plainColumn (derivedType ty)) | (name, ty) <- columns]
+    let output = [(name, plainColumn (derivedType ty)) | (name, ty) <- columns]
+    mapM_ (validateOutput . columnType . snd) output
+    Right output
+  where
+    -- \| 查询允许 NULL，其余类型复用声明校验
+    validateOutput CNull = Right ()
+    validateOutput ty = checkTypeParameters ty
 
 -- | 从最近层到最远层保存外部作用域
 type EnclosingScopes = [[(String, Column)]]
