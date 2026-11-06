@@ -731,6 +731,54 @@ fn decimal_writes_enforce_precision_before_wal() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// 定点舍入和大整数索引在重启后保持一致
+#[test]
+fn decimal_integer_bits_and_rounding_survive_restart() -> Result<(), Box<dyn std::error::Error>> {
+    let (server, data) = start_server();
+    let mut c = connect()?;
+    request_ok(
+        &mut c,
+        serde_json::json!({"method":"create_table","table":"precise_inputs","columns":[{"name":"id","ty":"int"},{"name":"whole","ty":"decimal(21,2)"},{"name":"rounded","ty":"decimal(4,2)"}]}),
+    )?;
+    let expected = serde_json::json!([
+        {"id":1,"whole":9_007_199_254_740_993_i64,"rounded":0.54},
+        {"id":2,"whole":i64::MIN,"rounded":-0.56},
+        {"id":3,"whole":i64::MAX,"rounded":0.56}
+    ]);
+    request_ok(
+        &mut c,
+        serde_json::json!({"method":"insert_batch","table":"precise_inputs","rows":[
+            {"id":1,"whole":9_007_199_254_740_993_i64,"rounded":0.545},
+            {"id":2,"whole":i64::MIN,"rounded":-0.555},
+            {"id":3,"whole":i64::MAX,"rounded":0.555}
+        ]}),
+    )?;
+    request_ok(
+        &mut c,
+        serde_json::json!({"method":"create_index","table":"precise_inputs","column":"whole"}),
+    )?;
+    let scanned: serde_json::Value = serde_json::from_str(&send(
+        &mut c,
+        r#"{"method":"scan","table":"precise_inputs"}"#,
+    ))?;
+    assert_eq!(scanned["rows"], expected);
+    drop(c);
+    drop(server);
+    let _restarted = restart_at(data.path())?;
+    let mut c = connect()?;
+    let scanned: serde_json::Value = serde_json::from_str(&send(
+        &mut c,
+        r#"{"method":"scan","table":"precise_inputs"}"#,
+    ))?;
+    assert_eq!(scanned["rows"], expected);
+    let found: serde_json::Value = serde_json::from_str(&send(
+        &mut c,
+        r#"{"method":"lookup_by_index","table":"precise_inputs","column":"whole","key":9007199254740993}"#,
+    ))?;
+    assert_eq!(found["rows"], serde_json::json!([expected[0].clone()]));
+    Ok(())
+}
+
 /// 检查点失败封闭请求并在重启恢复
 #[test]
 fn checkpoint_failure_requires_recovery_and_preserves_committed_rows()

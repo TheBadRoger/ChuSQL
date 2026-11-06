@@ -3734,20 +3734,13 @@ fn normalize_decimal_row(row: &mut Row, columns: &[SchemaColumn]) -> std::io::Re
             && let Some(value) = row.get_mut(&column.name).filter(|v| !v.is_null())
         {
             let number = value
-                .as_f64()
+                .as_number()
                 .ok_or_else(|| std::io::Error::other("invalid decimal value"))?;
-            let factor = 10f64.powi(scale);
-            let scaled = number * factor;
-            if !scaled.is_finite() {
-                return Err(std::io::Error::other(
-                    "decimal value is not finite or exceeds precision",
-                ));
-            }
-            let rounded = scaled.round_ties_even() / factor;
-            if rounded.abs() >= 10f64.powi(precision - scale) {
-                return Err(std::io::Error::other("decimal value exceeds precision"));
-            }
-            *value = serde_json::json!(rounded);
+            *value = serde_json::Value::Number(crate::decimal::normalize(
+                number,
+                precision as usize,
+                scale as usize,
+            )?);
         }
     }
     Ok(())

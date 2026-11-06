@@ -59,6 +59,7 @@ import Data.Char (isDigit, isSpace, toLower)
 import Data.Hashable (Hashable (..))
 import Data.List (elemIndex, isPrefixOf, isSuffixOf, nub, stripPrefix)
 import Data.Maybe (fromMaybe, mapMaybe)
+import Data.Scientific (fromFloatDigits)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Lazy as TL
@@ -453,24 +454,27 @@ toFloat _ (VInt n) = Right (VFloat (fromIntegral n))
 toFloat _ (VFloat d) = Right (VFloat d)
 toFloat t _ = Left ("cannot put this value into " ++ typeLabel t)
 
--- | DECIMAL 按小数位四舍五入
+-- | 按十进制半值取偶舍入并保留整数精度
 toDecimal :: Int -> Int -> Value -> Either String Value
 toDecimal p s v
     | p <= 0 || p > 308 || s < 0 || s > p = Left "invalid decimal precision or scale"
     | otherwise = case v of
-        VInt n -> rounded (fromIntegral n)
+        VInt n
+            | abs (toInteger n) >= 10 ^ (p - s) -> Left "decimal value exceeds precision"
+            | otherwise -> Right (VInt n)
         VFloat d -> rounded d
         _ -> Left ("cannot put this value into " ++ typeLabel (CDecimal p s))
   where
     -- \| 缩放因子
-    scale = (10 :: Double) ^ s
-    -- \| 按比例四舍五入
+    scale = 10 ^ s :: Integer
+    -- \| 用十进制有理数舍入，最后恢复浮点表示
     rounded d
-        | isNaN d || isInfinite d || isInfinite (d * scale) = Left "decimal value is not finite or exceeds precision"
-        | abs result >= (10 :: Double) ^ (p - s) = Left "decimal value exceeds precision"
+        | isNaN d || isInfinite d = Left "decimal value is not finite or exceeds precision"
+        | abs coefficient >= 10 ^ p = Left "decimal value exceeds precision"
         | otherwise = Right (VFloat result)
       where
-        result = fromIntegral (round (d * scale) :: Integer) / scale
+        coefficient = round (toRational (fromFloatDigits d) * fromInteger scale) :: Integer
+        result = fromRational (toRational coefficient / fromInteger scale)
 
 -- | 字符串收进文本列
 toText :: ColumnType -> Value -> Either String Value

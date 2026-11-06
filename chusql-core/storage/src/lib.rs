@@ -3,6 +3,7 @@
 pub mod btree;
 pub mod catalog;
 pub mod config;
+mod decimal;
 pub mod ffi;
 pub mod heap;
 pub mod log;

@@ -23,7 +23,7 @@ import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser)
 import Data.Char (isDigit)
-import Data.Scientific (base10Exponent, floatingOrInteger, fromFloatDigits)
+import Data.Scientific (base10Exponent, coefficient, floatingOrInteger, fromFloatDigits)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
@@ -480,10 +480,26 @@ valueToJSON (VRuntime tid value) = object ["__chusql_runtime_v1" .= runtimeToJSO
 -- | JSON 解回值
 valueFromJSON :: A.Value -> Parser Value
 valueFromJSON A.Null = pure VNull
-valueFromJSON (A.Number n) =
-    case floatingOrInteger n :: Either Double Integer of
-        Right i -> pure (VInt (fromIntegral i))
-        Left d -> pure (VFloat d)
+valueFromJSON (A.Number n)
+    | coefficient n == 0 = pure (VInt 0)
+    | base10Exponent n > 308 = fail "numeric value is not finite or exceeds Double range"
+    | otherwise = case floatingOrInteger n :: Either Double Integer of
+        Right i
+            | i >= toInteger (minBound :: Int), i <= toInteger (maxBound :: Int) -> pure (VInt (fromInteger i))
+            | base10Exponent n /= 0 -> finiteFloat
+            | let d = fromInteger i
+            , not (isNaN d || isInfinite d)
+            , truncate d == i -> pure (VFloat d)
+            | otherwise -> fail "integer value exceeds Int range"
+        Left _ -> finiteFloat
+  where
+    -- \| 浮点形式的数值须能表示为有限 Double
+    finiteFloat = case floatingOrInteger n :: Either Double Integer of
+        Left d | not (isNaN d || isInfinite d) -> pure (VFloat d)
+        Right i
+            | let d = fromInteger i
+            , not (isNaN d || isInfinite d) -> pure (VFloat d)
+        _ -> fail "numeric value is not finite or exceeds Double range"
 valueFromJSON (A.String s) = pure (VStr (T.unpack s))
 valueFromJSON (A.Bool b) = pure (VBool b)
 valueFromJSON (A.Object fields)

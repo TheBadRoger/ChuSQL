@@ -1307,6 +1307,25 @@ spec = do
             withType (maybeType (listType intType)) $ \tid -> do
                 let value = SQL.VRuntime tid (RMaybe (Just (RList [RInt 1, RInt 2])))
                 parseEither valueFromJSON (valueToJSON value) `shouldBe` Right value
+        it "rejects overflowing wire integers while keeping finite exponent numbers" $ do
+            mapM_
+                (\value -> parseEither valueFromJSON (valueToJSON (SQL.VInt value)) `shouldBe` Right (SQL.VInt value))
+                [minBound, maxBound, 9007199254740993]
+            mapM_
+                (\input -> case A.eitherDecode (BS.pack input) of
+                    Left err -> expectationFailure err
+                    Right value -> parseEither valueFromJSON value `shouldSatisfy` either (isInfixOf "integer value exceeds Int range") (const False))
+                ["9223372036854775809", "-9223372036854775809"]
+            parseEither valueFromJSON (A.Number 9223372036854775808)
+                `shouldBe` Right (SQL.VFloat 9223372036854775808)
+            let largeFloat = do
+                    value <- A.eitherDecode (A.encode (valueToJSON (SQL.VFloat 1.23e19)))
+                    parseEither valueFromJSON value
+            largeFloat `shouldBe` Right (SQL.VFloat 1.23e19)
+            parseEither valueFromJSON (valueToJSON (SQL.VFloat 1e100)) `shouldBe` Right (SQL.VFloat 1e100)
+            case A.eitherDecode (BS.pack "1e10000") of
+                Left _ -> pure ()
+                Right value -> parseEither valueFromJSON value `shouldSatisfy` isFailure
         it "round trips typed schema identities through catalog type names" $
             withType (tupleType [intType, listType stringType]) $ \tid ->
                 SQL.parseColumnType (SQL.typeName (SQL.CRuntime tid)) `shouldBe` Just (SQL.CRuntime tid)

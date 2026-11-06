@@ -3036,6 +3036,30 @@ main = hspec $ do
                     `shouldReturn` Right
                         [[("id", VInt 1), ("qty", VInt 5), ("name", VStr "abc")]]
 
+        it "keeps DECIMAL integer inputs and decimal ties through FFI and restart" $ do
+            withTestSession $ \srv -> do
+                withServerEnv srv $
+                    mapM_
+                        (\source -> ipcDomainSql source `shouldReturn` Right [])
+                        [ "CREATE DOMAIN money AS DECIMAL(21,2)"
+                        , "CREATE TABLE decimal_inputs (id INT, whole money, rounded DECIMAL(4,2))"
+                        , "INSERT INTO decimal_inputs (id, whole, rounded) VALUES (1, 9007199254740993, 0.545), (2, -9007199254740993, -0.555)"
+                        , "CREATE INDEX ON decimal_inputs (whole)"
+                        , "UPDATE decimal_inputs SET whole = whole + 1 WHERE id = 1"
+                        , "CREATE TABLE decimal_wide (amount DECIMAL(23,2))"
+                        , "INSERT INTO decimal_wide (amount) VALUES (1.23e19)"
+                        ]
+                closeConnection
+                openSessionIn (dataDir srv)
+                withServerEnv srv $ do
+                    ipcDomainSql "SELECT whole, rounded FROM decimal_inputs ORDER BY id"
+                        `shouldReturn` Right
+                            [[("whole", VInt 9007199254740994), ("rounded", VFloat 0.54)], [("whole", VInt (-9007199254740993)), ("rounded", VFloat (-0.56))]]
+                    ipcDomainSql "SELECT id FROM decimal_inputs WHERE whole = 9007199254740994"
+                        `shouldReturn` Right [[("id", VInt 1)]]
+                    ipcDomainSql "SELECT amount FROM decimal_wide"
+                        `shouldReturn` Right [[("amount", VFloat 1.23e19)]]
+
         it "keeps enclosing scopes distinct through real storage" $ do
             withTestSession $ \srv -> withServerEnv srv $ do
                 -- \| 解析并通过真实存储执行相关查询
@@ -3719,6 +3743,13 @@ main = hspec $ do
             coerceValue (CDecimal 2 0) (VFloat 2.5) `shouldBe` Right (VFloat 2)
             coerceValue (CDomain "amount" (CDecimal 4 2)) (VInt 100) `shouldSatisfy` isLeft
             coerceValue (CDecimal 309 0) (VInt 1) `shouldSatisfy` isLeft
+        it "rounds decimal ties in base ten and keeps exact integer inputs" $ do
+            mapM_
+                (\(input, expected) -> coerceValue (CDecimal 4 2) (VFloat input) `shouldBe` Right (VFloat expected))
+                [(0.545, 0.54), (0.555, 0.56), (-0.545, -0.54), (-0.555, -0.56)]
+            mapM_
+                (\value -> coerceValue (CDecimal 21 2) (VInt value) `shouldBe` Right (VInt value))
+                [9007199254740993, minBound, maxBound]
         it "rejects invalid decimal definitions and overflowing defaults" $ do
             mapM_
                 (\query -> (parseStatement query >>= runStatement testDB) `shouldSatisfy` isLeft)
