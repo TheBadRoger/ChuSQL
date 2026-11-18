@@ -22,23 +22,28 @@ import Data.List (nub)
 -- SQL 查询绑定边界：保存解析后的类型、函数身份及输出 schema。
 
 -- | 保存仅由 schema 绑定的执行计划
-data BoundQuery = BoundQuery Database [String] [(String, ColumnType)] RelOp
+data BoundQuery = BoundQuery Database Database [(String, ColumnType)] RelOp [(String, Maybe [String])]
 
 -- | 保留查询输出的完整 SQL 类型及参数
 queryTypes :: BoundQuery -> [(String, ColumnType)]
-queryTypes (BoundQuery _ _ types _) = types
+queryTypes (BoundQuery _ _ types _ _) = types
 
 -- | 从扫描布局提取读取列，复杂子查询保守读取完整行
 queryReads :: BoundQuery -> [(String, Maybe [String])]
-queryReads (BoundQuery _ dependencies _ plan) =
+queryReads (BoundQuery _ _ _ _ readsNeeded) = readsNeeded
+
+-- | 汇总计划的读取需求，供缓存计划复用
+planReads :: [String] -> RelOp -> [(String, Maybe [String])]
+planReads dependencies plan =
     [(name, columns name) | name <- dependencies]
   where
     -- \| 合并同表的全部扫描需求
-    columns name = case scanReads plan of
+    columns name = case requirements of
         Nothing -> Nothing
-        Just requirements -> case [cols | (table, cols) <- requirements, table == name] of
+        Just scans -> case [cols | (table, cols) <- scans, table == name] of
             [] -> Nothing
             values -> nub . concat <$> sequence values
+    requirements = scanReads plan
     -- \| 子查询表达式保持完整布局，其余沿算子树收集
     scanReads op = case op of
         Scan _ table cols -> Just [(table, cols)]
@@ -68,11 +73,12 @@ bindQuery catalog statement = do
     bound <- bindOptimizedRelOp schemaOnly [] plan
     let sources = queryTables resolved
         dependencies = sources ++ domainDependencies schemaOnly sources
-    Right (BoundQuery schemaOnly dependencies (map (second columnType) columns) bound)
+        guardedTables = [(name, table) | (name, table) <- schemaOnly, name `elem` dependencies]
+    Right (BoundQuery schemaOnly guardedTables (map (second columnType) columns) bound (planReads dependencies bound))
 
 -- | 执行绑定查询并校验输出类型
 executeQueryM :: (MonadStorage m) => BoundQuery -> m (Either String [Row])
-executeQueryM (BoundQuery catalog dependencies columns plan) = do
+executeQueryM (BoundQuery catalog guardedTables columns plan _) = do
     current <- schema
     case current >>= validateDependencies guardedTables of
         Left err -> pure (Left err)
@@ -83,7 +89,6 @@ executeQueryM (BoundQuery catalog dependencies columns plan) = do
                     (evalRelOpM catalog plan)
             pure (result >>= mapM validateRow)
   where
-    guardedTables = [(name, table) | (name, table) <- catalog, name `elem` dependencies]
     -- \| 校验完整输出行而不重新解析函数
     validateRow row
         | map fst row /= map fst columns = Left "bound query output schema mismatch"

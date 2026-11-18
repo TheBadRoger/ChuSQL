@@ -675,45 +675,42 @@ impl Server {
     }
 
     /// 先写 WAL 再改数据
-    fn write_via_wal(&self, op: &WalOp) -> std::io::Result<()> {
+    fn write_via_wal(&self, mut op: WalOp) -> std::io::Result<()> {
         let _guard = self.write_lock.lock().unwrap();
         if self.recovery_required.load(Ordering::Acquire) {
             return Err(std::io::Error::other("storage recovery required"));
         }
-        let op = self.normalize_decimal_write(op)?;
+        self.normalize_decimal_write(&mut op)?;
         self.validate_op(&op)?;
         self.validate_domains(&op)?;
         self.group_via_wal(std::slice::from_ref(&op))
     }
 
     /// 写日志前规范化定点数值
-    fn normalize_decimal_write(&self, op: &WalOp) -> std::io::Result<WalOp> {
-        let mut normalized = op.clone();
+    fn normalize_decimal_write(&self, op: &mut WalOp) -> std::io::Result<()> {
         let catalog = self
             .catalog
             .lock()
             .map_err(|_| std::io::Error::other("catalog lock poisoned"))?;
-        let (table, rows): (&str, &mut [Row]) = match &mut normalized {
+        let (table, rows): (&str, &mut [Row]) = match op {
             WalOp::Insert { table, row } => (table, std::slice::from_mut(row)),
-            WalOp::InsertBatch { table, rows } | WalOp::ReplaceAll { table, rows } => {
-                (table, rows)
-            }
+            WalOp::InsertBatch { table, rows } | WalOp::ReplaceAll { table, rows } => (table, rows),
             WalOp::CreateTable { columns, .. } => {
                 for column in columns {
                     decimal_parameters(&column.ty)?;
                 }
-                return Ok(normalized);
+                return Ok(());
             }
             WalOp::ReplaceSchema { columns, rows, .. } => {
                 normalize_decimal_rows(rows, columns)?;
-                return Ok(normalized);
+                return Ok(());
             }
-            _ => return Ok(normalized),
+            _ => return Ok(()),
         };
         if let Some(schema) = catalog.describe(table) {
             normalize_decimal_rows(rows, &schema.columns)?;
         }
-        Ok(normalized)
+        Ok(())
     }
 
     /// 校验命名类型引用与删除依赖
@@ -827,7 +824,7 @@ impl Server {
             if !valid_storage_name(table) {
                 return Err(std::io::Error::other("invalid table name"));
             }
-            let wal_op = match op {
+            let mut wal_op = match op {
                 StorageOp::Upsert { table, rows } => WalOp::InsertBatch {
                     table: table.clone(),
                     rows: rows.clone(),
@@ -841,7 +838,7 @@ impl Server {
                     rows: rows.clone(),
                 },
             };
-            let wal_op = self.normalize_decimal_write(&wal_op)?;
+            self.normalize_decimal_write(&mut wal_op)?;
             self.validate_op(&wal_op)?;
             wal_ops.push(wal_op);
         }
@@ -1437,7 +1434,7 @@ impl Server {
                 table,
                 rows: filled,
             };
-            self.write_via_wal(&op)?;
+            self.write_via_wal(op)?;
         }
         let mut catalog = self
             .catalog
@@ -1640,7 +1637,7 @@ impl Server {
             column: column.to_string(),
             schema_version: None,
         };
-        self.write_via_wal(&op)
+        self.write_via_wal(op)
     }
 
     /// 复制影子堆并在短写门内追平后发布
@@ -1774,7 +1771,7 @@ impl Server {
             std::fs::File::open(&self.cfg.data_dir)?.sync_all()?;
             let mut old = vec![self.table_path(table)];
             old.extend(columns.iter().map(|column| self.index_path(table, column)));
-            self.write_via_wal(&WalOp::Migrate {
+            self.write_via_wal(WalOp::Migrate {
                 table: table.to_owned(),
                 object_id: schema.object_id,
                 source,
@@ -1872,7 +1869,7 @@ impl Server {
             table: table.to_string(),
             rows,
         };
-        self.write_via_wal(&op)
+        self.write_via_wal(op)
     }
 
     /// 启动时整理：把还留着隐藏列的表逐张重写
@@ -2702,7 +2699,7 @@ impl Server {
                 log_debug!(request, "insert table={}", table);
                 let tname = table.clone();
                 let op = WalOp::Insert { table, row };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "insert {}: {}", tname, e);
@@ -2717,7 +2714,7 @@ impl Server {
                 log_debug!(request, "insert_batch table={} rows={}", table, rows.len());
                 let tname = table.clone();
                 let op = WalOp::InsertBatch { table, rows };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "insert_batch {}: {}", tname, e);
@@ -2732,7 +2729,7 @@ impl Server {
                 log_debug!(request, "delete_keys table={} keys={}", table, keys.len());
                 let tname = table.clone();
                 let op = WalOp::DeleteKeys { table, keys };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "delete_keys {}: {}", tname, e);
@@ -2826,7 +2823,7 @@ impl Server {
                 log_debug!(request, "replace_all table={} rows={}", table, rows.len());
                 let tname = table.clone();
                 let op = WalOp::ReplaceAll { table, rows };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "replace_all {}: {}", tname, e);
@@ -3050,7 +3047,7 @@ impl Server {
                     columns,
                     object_id: None,
                 };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "create_table {}: {}", tname, e);
@@ -3078,7 +3075,7 @@ impl Server {
                 }
                 let tname = table.clone();
                 let op = WalOp::DropTable { table };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "drop_table {}: {}", tname, e);
@@ -3099,7 +3096,7 @@ impl Server {
                 }
                 let tname = table.clone();
                 let op = WalOp::CreateIndex { table, column };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "create_index {}: {}", tname, e);
@@ -3120,7 +3117,7 @@ impl Server {
                 }
                 let tname = table.clone();
                 let op = WalOp::DropIndex { table, column };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "drop_index {}: {}", tname, e);
@@ -3175,7 +3172,7 @@ impl Server {
                     rows,
                     schema_version: None,
                 };
-                match self.write_via_wal(&op) {
+                match self.write_via_wal(op) {
                     Ok(()) => Response::Ok,
                     Err(e) => {
                         log_warn!(request, "replace_schema {}: {}", tname, e);
@@ -3277,7 +3274,7 @@ impl Server {
                 return Err(Error::other("ALTER DOMAIN cannot change base type"));
             }
         }
-        self.write_via_wal(&WalOp::ReplaceSchema {
+        self.write_via_wal(WalOp::ReplaceSchema {
             table,
             columns,
             rows: Vec::new(),
@@ -3721,10 +3718,7 @@ impl Drop for Server {
 }
 
 /// 每批解析一次精度，再按原顺序规范化行
-fn normalize_decimal_rows(
-    rows: &mut [Row],
-    columns: &[SchemaColumn],
-) -> std::io::Result<()> {
+fn normalize_decimal_rows(rows: &mut [Row], columns: &[SchemaColumn]) -> std::io::Result<()> {
     let mut decimals = Vec::new();
     for column in columns {
         if let Some((precision, scale)) = decimal_parameters(&column.ty)? {
@@ -3742,11 +3736,8 @@ fn normalize_decimal_rows(
             let number = value
                 .as_number()
                 .ok_or_else(|| std::io::Error::other("invalid decimal value"))?;
-            *value = serde_json::Value::Number(crate::decimal::normalize(
-                number,
-                precision,
-                scale,
-            )?);
+            *value =
+                serde_json::Value::Number(crate::decimal::normalize(number, precision, scale)?);
         }
     }
     Ok(())
@@ -4717,7 +4708,7 @@ mod migration_tests {
             data_dir: directory.path().into(),
             ..Config::default()
         })?);
-        server.write_via_wal(&WalOp::CreateTable {
+        server.write_via_wal(WalOp::CreateTable {
             table: "items".into(),
             columns: vec![],
             object_id: None,
@@ -4725,7 +4716,7 @@ mod migration_tests {
         let initial: Vec<Row> = serde_json::from_value(
             json!([{"id":1,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"c"}]),
         )?;
-        server.write_via_wal(&WalOp::InsertBatch {
+        server.write_via_wal(WalOp::InsertBatch {
             table: "items".into(),
             rows: initial,
         })?;
@@ -4736,13 +4727,13 @@ mod migration_tests {
         let worker = Arc::clone(&server);
         let migration = std::thread::spawn(move || worker.online_compact("items"));
         barrier.wait();
-        server.write_via_wal(&WalOp::DeleteKeys {
+        server.write_via_wal(WalOp::DeleteKeys {
             table: "items".into(),
             keys: vec![1, 2],
         })?;
         let changed: Vec<Row> =
             serde_json::from_value(json!([{"id":1,"name":"changed"},{"id":4,"name":"new"}]))?;
-        server.write_via_wal(&WalOp::InsertBatch {
+        server.write_via_wal(WalOp::InsertBatch {
             table: "items".into(),
             rows: changed,
         })?;
@@ -4784,13 +4775,13 @@ mod migration_tests {
             ..Config::default()
         };
         let server = Server::new(config.clone())?;
-        server.write_via_wal(&WalOp::CreateTable {
+        server.write_via_wal(WalOp::CreateTable {
             table: "items".into(),
             columns: vec![],
             object_id: None,
         })?;
         let rows: Vec<Row> = serde_json::from_value(json!([{"id":1,"name":"retained"}]))?;
-        server.write_via_wal(&WalOp::InsertBatch {
+        server.write_via_wal(WalOp::InsertBatch {
             table: "items".into(),
             rows: rows.clone(),
         })?;
@@ -4847,7 +4838,7 @@ mod migration_tests {
             data_dir: directory.path().into(),
             ..Config::default()
         })?;
-        server.write_via_wal(&WalOp::CreateTable {
+        server.write_via_wal(WalOp::CreateTable {
             table: "items".into(),
             columns: vec![],
             object_id: None,

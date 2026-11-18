@@ -368,7 +368,7 @@ readRequestLine handle limit = collect [] 0
         Nothing
             | used > limit && (used - limit > 1 || BSC.null bytes || BSC.last bytes /= '\r') -> pure Nothing
             | otherwise -> do
-                next <- BSC.hGetSome handle (max 1 (min 4094 (limit - used) + 2))
+                next <- BSC.hGetSome handle 4096
                 if BSC.null next
                     then
                         if used == 0
