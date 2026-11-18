@@ -5,6 +5,16 @@ use std::io;
 
 /// 十进制半值取偶，精度检查早于 JSON 重编码
 pub(crate) fn normalize(number: &Number, precision: usize, scale: usize) -> io::Result<Number> {
+    let magnitude = number
+        .as_u64()
+        .or_else(|| number.as_i64().map(i64::unsigned_abs));
+    if let Some(magnitude) = magnitude {
+        let integer_digits = precision - scale;
+        if integer_digits < 20 && magnitude >= 10_u64.pow(integer_digits as u32) {
+            return Err(io::Error::other("decimal value exceeds precision"));
+        }
+        return Ok(number.clone());
+    }
     let text = number.to_string();
     let negative = text.starts_with('-');
     let unsigned = text.trim_start_matches('-');
@@ -114,6 +124,9 @@ mod tests {
             Number::from(u64::MAX)
         );
         assert!(normalize(&Number::from(100), 2, 0).is_err());
+        assert!(normalize(&Number::from(-100), 4, 2).is_err());
+        assert!(normalize(&Number::from(1), 2, 2).is_err());
+        assert_eq!(normalize(&Number::from(0), 2, 2).unwrap(), Number::from(0));
         let large_float = normalize(&Number::from_f64(1.23e19).unwrap(), 23, 2).unwrap();
         assert_eq!(large_float.as_f64(), Some(1.23e19));
         assert_eq!(

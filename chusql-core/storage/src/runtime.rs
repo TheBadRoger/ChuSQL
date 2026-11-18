@@ -693,10 +693,10 @@ impl Server {
             .catalog
             .lock()
             .map_err(|_| std::io::Error::other("catalog lock poisoned"))?;
-        let (table, rows): (&str, Vec<&mut Row>) = match &mut normalized {
-            WalOp::Insert { table, row } => (table, vec![row]),
+        let (table, rows): (&str, &mut [Row]) = match &mut normalized {
+            WalOp::Insert { table, row } => (table, std::slice::from_mut(row)),
             WalOp::InsertBatch { table, rows } | WalOp::ReplaceAll { table, rows } => {
-                (table, rows.iter_mut().collect())
+                (table, rows)
             }
             WalOp::CreateTable { columns, .. } => {
                 for column in columns {
@@ -705,20 +705,13 @@ impl Server {
                 return Ok(normalized);
             }
             WalOp::ReplaceSchema { columns, rows, .. } => {
-                for column in columns.iter() {
-                    decimal_parameters(&column.ty)?;
-                }
-                for row in rows {
-                    normalize_decimal_row(row, columns)?;
-                }
+                normalize_decimal_rows(rows, columns)?;
                 return Ok(normalized);
             }
             _ => return Ok(normalized),
         };
         if let Some(schema) = catalog.describe(table) {
-            for row in rows {
-                normalize_decimal_row(row, &schema.columns)?;
-            }
+            normalize_decimal_rows(rows, &schema.columns)?;
         }
         Ok(normalized)
     }
@@ -3727,19 +3720,32 @@ impl Drop for Server {
     }
 }
 
-/// 按列精度规范化一行定点数
-fn normalize_decimal_row(row: &mut Row, columns: &[SchemaColumn]) -> std::io::Result<()> {
+/// 每批解析一次精度，再按原顺序规范化行
+fn normalize_decimal_rows(
+    rows: &mut [Row],
+    columns: &[SchemaColumn],
+) -> std::io::Result<()> {
+    let mut decimals = Vec::new();
     for column in columns {
-        if let Some((precision, scale)) = decimal_parameters(&column.ty)?
-            && let Some(value) = row.get_mut(&column.name).filter(|v| !v.is_null())
-        {
+        if let Some((precision, scale)) = decimal_parameters(&column.ty)? {
+            decimals.push((&column.name, precision as usize, scale as usize));
+        }
+    }
+    if decimals.is_empty() {
+        return Ok(());
+    }
+    for row in rows {
+        for &(name, precision, scale) in &decimals {
+            let Some(value) = row.get_mut(name).filter(|v| !v.is_null()) else {
+                continue;
+            };
             let number = value
                 .as_number()
                 .ok_or_else(|| std::io::Error::other("invalid decimal value"))?;
             *value = serde_json::Value::Number(crate::decimal::normalize(
                 number,
-                precision as usize,
-                scale as usize,
+                precision,
+                scale,
             )?);
         }
     }
