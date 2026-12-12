@@ -36,4 +36,4 @@ pwsh -NoProfile -File gate-check/run-gate.ps1 -Only stack  # 只跑 Haskell 车�
 ## 约定
 
 - 局部改动运行受影响模块的规定测试；较大改动由 agent 运行全量门禁。
-- 计数、验收状态与主线进度以 `.agents/context/progress.txt` 为准。
+- 在 Git 提交正文记录验证范围、结果和未执行的用例。用 `git log -n 10 --format=full` 查看近期进度与验收结果。

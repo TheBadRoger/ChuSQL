@@ -39,7 +39,7 @@ description: 修改 ChuSQL SQL 类型、值表示、赋值转换、类型推导�
 
 - DOMAIN 使用 domainTableName 与目录定义解析基础类型、依赖及循环；不能拿解析器占位基础类型直接执行。系统内建类型目录也不是通过增加行即可扩展的插件注册表。
 - 命名 ENUM 沿用领域目录及依赖守卫；EnumLiteral 在字符串常量的比较、IN / ANY 上下文绑定，枚举列与普通文本列不能自动转换。标签参数由 validEnumLabels 统一校验：非空集合、无重复、每项至多 63 个 UTF-8 字节且无 NUL。引导仅保留原生 Bool，不预装 BoolText / YesNo / OnOff。
-- Date / Timestamp / Blob 在 QueryType 保留 CompatibilityType；ColumnType 与 RelOp 仍有真实消费者，须随真实消费者一起维护。
+- BoundQuery 以完整 ColumnType 保存输出类型。元数据和结果行校验共用同一份类型信息，空结果也要校验类型参数。
 
 ### 编码与错误传播
 

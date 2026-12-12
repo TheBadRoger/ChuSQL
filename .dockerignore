@@ -1,5 +1,6 @@
 # 只发送构建所需源码，排除凭据、数据及宿主构建缓存。
 .git
+.agent
 .agents
 .codex
 .aws

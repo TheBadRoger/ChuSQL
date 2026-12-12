@@ -1,16 +1,13 @@
 # AI agent 协作资料
 
-本页帮助 AI agent 选择任务所需资料。按任务选择所需资料。
+在仓库根目录查看任务顺序、验收结果和适用的开发规则。
 
 ## 资料入口
 
-各文件的职责如下：
-
-- 根目录 `AGENTS.md`：开发规则和测试入口。
-- `context/progress.txt`：唯一进度、测试计数和验收来源。
-- `context/known-issues.txt`：未解决限制；`design-decisions.txt`：现有设计约束。
-- `context/main-roadmap.txt`：长期阶段；`side-branch-plan.txt`：近期任务及依赖。
-- `skills/chusql-*/`：类型、存储、跨组件边界三个项目专用技能。
+- 从[开发契约](../AGENTS.md)查找代码规范和测试入口。
+- 本机有 `.agent/plan.md` 时，按其中的顺序推进数据库改进。该文件位于仓库根目录下的 `.agent/`，只保存计划。
+- 用 `git log -n 10 --format=full` 查阅近期进度、验证结果和已知限制。进度只写入 Git 提交说明。
+- 在 `.agents/skills/` 中按任务选择类型、存储或跨组件边界技能。
 
 ## 文档与技能
 

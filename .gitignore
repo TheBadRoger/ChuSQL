@@ -93,7 +93,8 @@ learning
 !/.agents/skills/chusql-boundary-contracts/
 !/.agents/skills/chusql-storage-integrity/
 !/.agents/skills/chusql-type-system/
-/.agents/context/
+# 数据库推进计划仅在本机维护
+/.agent/plan.md
 /skills-lock.json
 
 # Docker 部署口令仅保存在本机。
