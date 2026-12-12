@@ -173,6 +173,7 @@ struct State {
     durable: Durable,
     transactions: HashMap<String, Transaction>,
     next_transaction: u64,
+    pruned_through: Option<u64>,
 }
 
 pub(crate) struct Mvcc {
@@ -217,15 +218,38 @@ fn unique_key(row: &Row, column: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// 按原行序建立业务键候选，重复键保留首次匹配顺序
-fn key_positions<'a>(rows: impl Iterator<Item = &'a Row>) -> HashMap<Vec<u8>, VecDeque<usize>> {
-    let mut positions: HashMap<Vec<u8>, VecDeque<usize>> = HashMap::new();
-    for (position, row) in rows.enumerate() {
-        if let Some(key) = unique_key(row, "id") {
-            positions.entry(key).or_default().push_back(position);
-        }
+#[derive(PartialEq, Eq, Hash)]
+enum MatchKey<'a> {
+    Id(Vec<u8>),
+    Contents(Vec<(&'a String, &'a serde_json::Value)>),
+}
+
+/// 无业务键时按列名排序，以完整行判等
+fn match_key(row: &Row) -> MatchKey<'_> {
+    if let Some(key) = unique_key(row, "id") {
+        return MatchKey::Id(key);
     }
-    positions
+    let mut fields: Vec<_> = row.iter().collect();
+    fields.sort_unstable_by_key(|(name, _)| *name);
+    MatchKey::Contents(fields)
+}
+
+/// 按原行序消耗候选，重复行各匹配一次
+fn match_positions<'a>(old: impl Iterator<Item = &'a Row>, rows: &'a [Row]) -> Vec<Option<usize>> {
+    let mut positions: HashMap<_, VecDeque<_>> = HashMap::new();
+    for (position, row) in old.enumerate() {
+        positions
+            .entry(match_key(row))
+            .or_default()
+            .push_back(position);
+    }
+    rows.iter()
+        .map(|row| {
+            positions
+                .get_mut(&match_key(row))
+                .and_then(VecDeque::pop_front)
+        })
+        .collect()
 }
 
 struct Change {
@@ -279,19 +303,11 @@ fn plans(state: &State, token: &str, ops: &[StorageOp]) -> io::Result<Vec<Change
         .into_iter()
         .map(|(table, rows)| {
             let old = visible(&state.durable.tables[&table], tx.snapshot);
-            let mut positions = key_positions(old.iter().map(|(_, version)| &version.row));
+            let positions = match_positions(old.iter().map(|(_, version)| &version.row), &rows);
             let mut used = HashSet::new();
             let mut wanted = Vec::new();
-            for row in rows {
-                let prior = match unique_key(&row, "id") {
-                    Some(key) => positions
-                        .get_mut(&key)
-                        .and_then(VecDeque::pop_front)
-                        .and_then(|position| old.get(position)),
-                    None => old
-                        .iter()
-                        .find(|(id, version)| !used.contains(id) && version.row == row),
-                };
+            for (row, prior) in rows.into_iter().zip(positions) {
+                let prior = prior.map(|position| &old[position]);
                 if let Some((id, _)) = prior {
                     used.insert(*id);
                     wanted.push((Some(*id), row));
@@ -340,35 +356,35 @@ fn merged_ops(state: &State, token: &str) -> io::Result<Vec<StorageOp>> {
             .into_iter()
             .map(|(id, v)| (id, v.row.clone()))
             .collect();
-        let mut removed = change.removed.clone();
+        let mut removed = change.removed;
         let mut appended = Vec::new();
-        for (id, row) in &change.wanted {
-            if id.is_none_or(|id| base.get(&id).is_none_or(|v| v.row != *row)) {
+        for (id, row) in change.wanted {
+            if id.is_none_or(|id| base.get(&id).is_none_or(|v| v.row != row)) {
                 if let Some(id) = id {
-                    removed.insert(*id);
+                    removed.insert(id);
                 }
-                appended.push(row.clone());
+                appended.push(row);
             }
         }
         if removed.is_empty() && appended.is_empty() {
             continue;
         }
-        let victims: Vec<_> = current
+        let integers: Option<Vec<_>> = current
             .iter()
             .filter(|(id, _)| removed.contains(id))
-            .map(|(_, row)| row.clone())
+            .map(|(_, row)| row.get("id").and_then(scalar_int))
             .collect();
         current.retain(|(id, _)| !removed.contains(id));
-        let integers: Option<Vec<_>> = victims
-            .iter()
-            .map(|row| row.get("id").and_then(scalar_int))
-            .collect();
         if let Some(ids) = integers.filter(|ids| {
-            ids.iter().collect::<HashSet<_>>().len() == ids.len()
+            if ids.is_empty() {
+                return true;
+            }
+            let keys: HashSet<_> = ids.iter().copied().collect();
+            keys.len() == ids.len()
                 && current.iter().all(|(_, row)| {
                     row.get("id")
                         .and_then(scalar_int)
-                        .is_none_or(|id| !ids.contains(&id))
+                        .is_none_or(|id| !keys.contains(&id))
                 })
         }) {
             if !ids.is_empty() {
@@ -395,26 +411,14 @@ fn merged_ops(state: &State, token: &str) -> io::Result<Vec<StorageOp>> {
     Ok(result)
 }
 
-/// 保留最老活跃快照仍可见的行版本
-fn prune(state: &mut State) {
-    let oldest = state
+/// 查找仍需保留的最早快照
+fn oldest_snapshot(state: &State) -> Option<u64> {
+    state
         .transactions
         .values()
         .filter(|tx| tx.aborted.is_none())
         .map(|tx| tx.snapshot)
         .min()
-        .unwrap_or(state.durable.csn);
-    for history in state.durable.tables.values_mut() {
-        let history = Arc::make_mut(history);
-        history.rows.retain(|_, chain| {
-            chain.retain(|version| version.end.is_none_or(|end| end > oldest));
-            !chain.is_empty()
-        });
-    }
-    state
-        .durable
-        .tables
-        .retain(|_, history| history.live || !history.rows.is_empty());
 }
 
 /// 查找从等待者回到自身的等待路径
@@ -441,6 +445,54 @@ fn abort(state: &mut State, token: &str, error: &str) {
     }
 }
 
+/// 检查排他锁对应的结构和行版本
+fn validate_key(state: &State, tx: &Transaction, key: &Key) -> io::Result<()> {
+    let table = match key {
+        Key::Table(id) | Key::Row(id, _) | Key::Unique(id, _, _) => id,
+    };
+    let expected = tx
+        .schemas
+        .iter()
+        .find(|schema| schema.object_id == *table)
+        .ok_or_else(|| io::Error::other("transaction schema missing"))?;
+    let current = state
+        .durable
+        .tables
+        .get(table)
+        .ok_or_else(|| io::Error::other("serialization_failure: transaction object changed"))?;
+    if !current.live
+        || current.schema.schema_version != expected.schema_version
+        || current.schema.columns != expected.columns
+    {
+        return Err(io::Error::other(
+            "serialization_failure: transaction schema changed",
+        ));
+    }
+    match key {
+        Key::Row(_, id) => {
+            let chain = current
+                .rows
+                .get(id)
+                .ok_or_else(|| io::Error::other("serialization_failure: row was removed"))?;
+            let before = chain
+                .iter()
+                .rev()
+                .find(|v| v.begin <= tx.snapshot && v.end.is_none_or(|end| tx.snapshot < end));
+            let latest = chain.last().filter(|v| v.end.is_none());
+            if before.map(|v| v.value_begin) != latest.map(|v| v.value_begin) {
+                return Err(io::Error::other(
+                    "serialization_failure: row version changed",
+                ));
+            }
+        }
+        Key::Table(_) if current.changed > tx.snapshot => {
+            return Err(io::Error::other("serialization_failure: table changed"));
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
 /// 复查对象、行版本以及串行化读取依赖
 fn validate(state: &State, token: &str, writes: bool) -> io::Result<()> {
     let tx = state
@@ -451,48 +503,7 @@ fn validate(state: &State, token: &str, writes: bool) -> io::Result<()> {
         return Err(io::Error::other(error.clone()));
     }
     for (key, _) in tx.held.iter().filter(|(_, exclusive)| **exclusive) {
-        let table = match key {
-            Key::Table(id) | Key::Row(id, _) | Key::Unique(id, _, _) => id,
-        };
-        let expected = tx
-            .schemas
-            .iter()
-            .find(|schema| schema.object_id == *table)
-            .ok_or_else(|| io::Error::other("transaction schema missing"))?;
-        let current =
-            state.durable.tables.get(table).ok_or_else(|| {
-                io::Error::other("serialization_failure: transaction object changed")
-            })?;
-        if !current.live
-            || current.schema.schema_version != expected.schema_version
-            || current.schema.columns != expected.columns
-        {
-            return Err(io::Error::other(
-                "serialization_failure: transaction schema changed",
-            ));
-        }
-        match key {
-            Key::Row(_, id) => {
-                let chain = current
-                    .rows
-                    .get(id)
-                    .ok_or_else(|| io::Error::other("serialization_failure: row was removed"))?;
-                let before = chain
-                    .iter()
-                    .rev()
-                    .find(|v| v.begin <= tx.snapshot && v.end.is_none_or(|end| tx.snapshot < end));
-                let latest = chain.last().filter(|v| v.end.is_none());
-                if before.map(|v| v.value_begin) != latest.map(|v| v.value_begin) {
-                    return Err(io::Error::other(
-                        "serialization_failure: row version changed",
-                    ));
-                }
-            }
-            Key::Table(_) if current.changed > tx.snapshot => {
-                return Err(io::Error::other("serialization_failure: table changed"));
-            }
-            _ => (),
-        }
+        validate_key(state, tx, key)?;
     }
     if writes && tx.serializable {
         for id in &tx.reads {
@@ -563,6 +574,7 @@ impl Mvcc {
                 durable,
                 transactions: HashMap::new(),
                 next_transaction: 0,
+                pruned_through: None,
             }),
             changed: Condvar::new(),
         })
@@ -722,20 +734,12 @@ impl Mvcc {
                 .into_iter()
                 .map(|(id, v)| (id, v.clone()))
                 .collect();
-            let mut positions = key_positions(old.iter().map(|(_, version)| &version.row));
+            let positions = match_positions(old.iter().map(|(_, version)| &version.row), &rows);
             let mut used = HashSet::new();
             let mut changed = history.schema.columns != schema.columns
                 || history.schema.schema_version != schema.schema_version;
-            for (position, row) in rows.into_iter().enumerate() {
-                let prior = match unique_key(&row, "id") {
-                    Some(key) => positions
-                        .get_mut(&key)
-                        .and_then(VecDeque::pop_front)
-                        .and_then(|position| old.get(position)),
-                    None => old
-                        .iter()
-                        .find(|(id, version)| !used.contains(id) && version.row == row),
-                };
+            for (position, (row, prior)) in rows.into_iter().zip(positions).enumerate() {
+                let prior = prior.map(|position| &old[position]);
                 let order = position as u64;
                 if let Some((id, previous)) = prior {
                     used.insert(*id);
@@ -820,31 +824,17 @@ impl Mvcc {
         }
         next.csn = csn;
         next.format = 2;
-        let oldest = state
-            .transactions
-            .values()
-            .filter(|tx| tx.aborted.is_none())
-            .map(|tx| tx.snapshot)
-            .min()
-            .unwrap_or(csn);
-        for history in next.tables.values_mut() {
-            if !history
-                .rows
-                .values()
-                .any(|chain| chain.iter().any(|v| v.end.is_some_and(|end| end <= oldest)))
-            {
-                continue;
-            }
-            let history = Arc::make_mut(history);
-            history.rows.retain(|_, chain| {
-                chain.retain(|v| v.end.is_none_or(|end| end > oldest));
-                !chain.is_empty()
-            });
+        let oldest = oldest_snapshot(&state).unwrap_or(csn);
+        // 新结束的版本在 csn 才能回收，旧快照仍可能保留它们。
+        if state.pruned_through != Some(oldest) || oldest == csn {
+            prune_durable(&mut next, oldest);
+        } else {
+            next.tables
+                .retain(|_, history| history.live || !history.rows.is_empty());
         }
-        next.tables
-            .retain(|id, history| current_ids.contains(id) || !history.rows.is_empty());
         self.persist(&state.durable, &next, oldest)?;
         state.durable = next;
+        state.pruned_through = Some(oldest);
         self.changed.notify_all();
         Ok(())
     }
@@ -1043,7 +1033,6 @@ impl Mvcc {
             .reads = touched;
         for (key, exclusive) in wanted {
             loop {
-                validate(&state, token, false)?;
                 let blockers: HashSet<_> = state
                     .transactions
                     .iter()
@@ -1055,6 +1044,10 @@ impl Mvcc {
                     .map(|(other, _)| other.clone())
                     .collect();
                 if blockers.is_empty() {
+                    // 持有状态锁时，只有新增排他锁需要校验。
+                    if exclusive {
+                        validate_key(&state, &state.transactions[token], &key)?;
+                    }
                     let tx = state
                         .transactions
                         .get_mut(token)
@@ -1087,6 +1080,8 @@ impl Mvcc {
                     .wait_timeout(state, remaining)
                     .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
                 state = next;
+                // 等待期间已释放状态锁，事务和版本都可能变化。
+                validate(&state, token, false)?;
             }
         }
         validate(&state, token, false)?;
@@ -1202,12 +1197,7 @@ impl Mvcc {
             .state
             .lock()
             .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
-        Ok(state
-            .transactions
-            .values()
-            .filter(|tx| tx.aborted.is_none())
-            .map(|tx| tx.snapshot)
-            .min())
+        Ok(oldest_snapshot(&state))
     }
 
     /// 结束事务并释放全部版本引用和行锁
@@ -1217,7 +1207,11 @@ impl Mvcc {
             .lock()
             .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
         state.transactions.remove(token);
-        prune(&mut state);
+        let oldest = oldest_snapshot(&state).unwrap_or(state.durable.csn);
+        if state.pruned_through != Some(oldest) {
+            prune_durable(&mut state.durable, oldest);
+            state.pruned_through = Some(oldest);
+        }
         for tx in state.transactions.values_mut() {
             tx.waiting.remove(token);
         }
@@ -1425,6 +1419,62 @@ mod tests {
         Ok(())
     }
 
+    /// 无键重复行按原序匹配并保留未改行身份
+    #[test]
+    fn keyless_duplicates_match_in_order() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mvcc = Mvcc::open(directory.path())?;
+        let mut table = schema();
+        table.columns.remove(0);
+        table.columns[0].unique = false;
+        let a = Row::from([("name".into(), json!("a"))]);
+        let b = Row::from([("name".into(), json!("b"))]);
+        let c = Row::from([("name".into(), json!("c"))]);
+        mvcc.publish(
+            1,
+            vec![(table.clone(), vec![a.clone(), b.clone(), a.clone()])],
+        )?;
+        let (token, _, _) = mvcc.begin(vec![table.clone()], false)?;
+        let edited = vec![b, a, c];
+        mvcc.lock(&token, &replace(edited.clone()), &[])?;
+        {
+            let state = mvcc.state.lock().unwrap();
+            let held = &state.transactions[&token].held;
+            assert_eq!(held.get(&Key::Row(1, 3)), Some(&true));
+            assert!(!held.contains_key(&Key::Row(1, 1)));
+        }
+        mvcc.publish(2, vec![(table, edited)])?;
+        mvcc.finish(&token)?;
+        let state = mvcc.state.lock().unwrap();
+        let ids: Vec<_> = visible(&state.durable.tables[&1], 2)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, [2, 1, 4]);
+        Ok(())
+    }
+
+    /// 批量加锁先报告旧版本冲突再等后续锁
+    #[test]
+    fn stale_row_fails_before_waiting_for_next_lock() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mvcc = Mvcc::open(directory.path())?;
+        mvcc.publish(1, vec![(schema(), rows("a", "b"))])?;
+        let (stale, _, _) = mvcc.begin(vec![schema()], false)?;
+        mvcc.publish(2, vec![(schema(), rows("aa", "b"))])?;
+        let (owner, _, _) = mvcc.begin(vec![schema()], false)?;
+        mvcc.lock(&owner, &replace(rows("aa", "bb")), &[])?;
+        let error = mvcc
+            .lock(&stale, &replace(rows("x", "y")), &[])
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "serialization_failure: row version changed"
+        );
+        mvcc.finish(&stale)?;
+        mvcc.finish(&owner)
+    }
+
     /// 写锁等待释放后拒绝旧版本更新
     #[test]
     fn waiter_rechecks_version_after_owner_commits() -> io::Result<()> {
@@ -1570,6 +1620,8 @@ mod tests {
         mvcc.publish(1, vec![(schema(), rows("a", "b"))])?;
         let (token, _, _) = mvcc.begin(vec![schema()], false)?;
         mvcc.publish(2, vec![(schema(), rows("aa", "b"))])?;
+        let (newer, _, _) = mvcc.begin(vec![schema()], false)?;
+        mvcc.finish(&newer)?;
         {
             let state = mvcc.state.lock().unwrap();
             assert_eq!(

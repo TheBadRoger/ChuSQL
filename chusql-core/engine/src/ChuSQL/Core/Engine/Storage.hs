@@ -4,6 +4,7 @@ module ChuSQL.Core.Engine.Storage (
 ) where
 
 import ChuSQL.Core.Model (Column, Database, Row, Table (..), Value (..))
+import Data.HashSet qualified as HS
 
 -- 存储层抽象：MonadStorage 类与 IndexResult。
 
@@ -77,9 +78,10 @@ class (Monad m) => MonadStorage m where
             Left e -> pure (Left e)
             Right rs -> replaceAll t [r | r <- rs, not (doomed r)]
       where
+        keys = HS.fromList ks
         -- \| 这一行要不要删
         doomed r = case lookup "id" r of
-            Just (VInt k) -> k `elem` ks
+            Just (VInt k) -> HS.member k keys
             _ -> False
 
     -- \| 整表替换

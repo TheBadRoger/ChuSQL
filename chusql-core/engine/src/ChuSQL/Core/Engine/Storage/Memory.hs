@@ -39,9 +39,13 @@ instance MonadStorage MemoryStorage where
         Right (Right (tableRows tbl), db)
 
     -- \| 追加一行
-    insert t r = MemoryStorage $ \db -> do
+    insert t r = insertMany t [r]
+
+    -- \| 整批追加，空批次无需查表
+    insertMany _ [] = pure (Right ())
+    insertMany t rows = MemoryStorage $ \db -> do
         tbl <- lookupTable db t
-        Right (Right (), replaceTable t tbl{tableRows = tableRows tbl ++ [r]} db)
+        Right (Right (), replaceTable t tbl{tableRows = tableRows tbl ++ rows} db)
 
     -- \| 整表替换
     replaceAll t rows = MemoryStorage $ \db -> do

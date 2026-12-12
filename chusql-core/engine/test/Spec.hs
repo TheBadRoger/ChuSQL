@@ -235,6 +235,22 @@ main = hspec $ do
             let result = parseStatement "SELECT DISTINCT user_id FROM orders ORDER BY product" >>= runStatement testDB
             result `shouldSatisfy` either (isInfixOf "must appear in the select list") (const False)
 
+    describe "Memory storage batches" $ do
+        -- \| 检查批量操作结果并取出用户行
+        let userRows action db = do
+                (result, changed) <- runMemoryStorage action db
+                void result
+                tableRows <$> lookupTable changed "users"
+        it "appends in order and deletes only matching integer keys" $ do
+            let extra = [[("id", VInt 4)], [("id", VNull)], [], [("id", VInt 5)]]
+                appended = users{tableRows = tableRows users ++ extra}
+            userRows (insertMany "users" extra) testDB `shouldBe` Right (tableRows appended)
+            userRows (deleteKeys "users" [4, 2, 3, 2, 99]) [("users", appended)]
+                `shouldBe` Right (take 1 (tableRows users) ++ drop 1 extra)
+        it "skips empty batches and reports a missing target on the first row" $ do
+            userRows (insertMany "missing" []) testDB `shouldBe` Right (tableRows users)
+            userRows (insertMany "missing" [[]]) testDB `shouldBe` Left "unknown table: missing"
+
     describe "Storage read failures" $ do
         it "rejects storage that silently ignores a bound read guard" $ do
             setStorageLink
