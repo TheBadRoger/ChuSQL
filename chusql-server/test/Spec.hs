@@ -55,7 +55,7 @@ import Control.Concurrent (forkFinally, forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, newMVar, putMVar, readMVar, takeMVar)
 import Control.Concurrent.QSem (signalQSem, waitQSem)
 import Control.Exception (IOException, bracket, bracket_, evaluate, finally, try)
-import Control.Monad (forM_, replicateM_, void, when, (>=>))
+import Control.Monad (forM_, void, when, (>=>))
 import Data.Aeson (decode)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
@@ -461,6 +461,15 @@ tcpClosed h = do
     done <- timeout (5 * 1000000) (hIsEOF h)
     done `shouldBe` Just True
 
+-- | 等待服务器归还所有连接名额
+connectionsReleased :: ServerEnv -> IO ()
+connectionsReleased env = timeout 1000000 released `shouldReturn` Just ()
+  where
+    -- \| 轮询在用连接数
+    released = do
+        count <- readMVar (srvConnectionCount env)
+        when (count /= 0) (threadDelay 1000 >> released)
+
 -- 用例
 
 -- | 协议与配置的用例
@@ -582,11 +591,7 @@ tcpServerSpec = do
                     reply <- tcpTalk first "{\"method\":\"hello\",\"protocol\":1}"
                     asText (at "status" reply) `shouldBe` "hello"
                     withConnection server tcpClosed
-                -- \| 等待断线的会话完成清理
-                let released = do
-                        count <- readMVar (srvConnectionCount env)
-                        if count == 0 then pure () else threadDelay 1000 >> released
-                timeout 1000000 released `shouldReturn` Just ()
+                connectionsReleased env
                 withConnection server $ \next -> do
                     reply <- tcpTalk next "{\"method\":\"hello\",\"protocol\":1}"
                     asText (at "status" reply) `shouldBe` "hello"
@@ -755,8 +760,18 @@ tcpServerSpec = do
                 withConnection handle $ \h -> do
                     reply <- tcpTalk h (BSC.pack ("{\"method\":\"query\",\"sql\":\"" ++ replicate 40 'a' ++ "\"}"))
                     asText (at "code" reply) `shouldBe` "too_large"
-        it "refuses oversized input before a newline and closes the connection" $
+                    tcpClosed h
+        it "returns one complete error and closes with unread chunks and a queued ping" $
             withTcpServer defaultServerConfig{scMaxMessage = 32} $ \_ handle ->
+                withConnection handle $ \h -> do
+                    BSC.hPutStr h (BSC.replicate 16384 'a' <> "\n{\"method\":\"ping\"}\n")
+                    hFlush h
+                    line <- timeout 1000000 (BSC.hGetLine h)
+                    fmap (Driver.decodeResponse . BL.fromStrict) line
+                        `shouldBe` Just (Right (Driver.RespError "too_large" "request line too large"))
+                    tcpClosed h
+        it "refuses oversized input and releases capacity without a newline or client close" $
+            withTcpServer defaultServerConfig{scMaxMessage = 32} $ \env handle ->
                 withConnection handle $ \h -> do
                     BSC.hPutStr h (BSC.replicate 33 'a')
                     hFlush h
@@ -765,14 +780,16 @@ tcpServerSpec = do
                         Nothing -> expectationFailure "oversized input waited for a newline"
                         Just raw -> asText (at "code" (fromMaybe A.Null (decode (BL.fromStrict raw)))) `shouldBe` "too_large"
                     tcpClosed h
+                    connectionsReleased env
         it "accepts exact-limit CRLF frames and preserves pipelined requests" $
             withTcpServer defaultServerConfig{scMaxMessage = 17} $ \_ handle ->
                 withConnection handle $ \h -> do
-                    BSC.hPutStr h "{\"method\":\"ping\"}\r\n{\"method\":\"ping\"}\n"
+                    BSC.hPutStr h "{\"method\":\"ping\"}\r\n{\"method\":\"quit\"}\n"
                     hFlush h
-                    replicateM_ 2 $ do
+                    forM_ ["pong", "bye"] $ \expected -> do
                         raw <- timeout 1000000 (BSC.hGetLine h)
-                        fmap (asText . at "status" . fromMaybe A.Null . decode . BL.fromStrict) raw `shouldBe` Just "pong"
+                        fmap (asText . at "status" . fromMaybe A.Null . decode . BL.fromStrict) raw `shouldBe` Just expected
+                    tcpClosed h
         it "ping answers pong and quit closes the connection" $
             withTcpServer defaultServerConfig $ \_ handle ->
                 withConnection handle $ \h -> do

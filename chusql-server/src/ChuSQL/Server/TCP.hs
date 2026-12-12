@@ -30,7 +30,6 @@ import Control.Concurrent.QSem (QSem, newQSem, signalQSem, waitQSem)
 import Control.Exception (IOException, bracket, bracket_, finally, mask, onException, try)
 import Control.Monad (filterM, unless, void, when)
 import qualified Data.ByteString.Char8 as BSC
-import qualified Data.ByteString.Lazy.Char8 as BLC
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (minimumBy)
 import qualified Data.Map.Strict as Map
@@ -42,6 +41,7 @@ import Network.Socket (
     AddrInfo (..),
     AddrInfoFlag (AI_PASSIVE),
     SockAddr (SockAddrInet, SockAddrInet6),
+    ShutdownCmd (ShutdownSend),
     Socket,
     SocketOption (NoDelay, ReuseAddr),
     SocketType (Stream),
@@ -56,10 +56,12 @@ import Network.Socket (
     getSocketName,
     listen,
     setSocketOption,
+    shutdown,
     socket,
-    socketToHandle,
  )
-import System.IO (BufferMode (LineBuffering), Handle, IOMode (ReadWriteMode), hClose, hFlush, hPutStrLn, hSetBuffering, hSetNewlineMode, noNewlineTranslation, stderr)
+import Network.Socket.ByteString (recv)
+import Network.Socket.ByteString.Lazy (sendAll)
+import System.IO (hPutStrLn, stderr)
 #if defined(linux_HOST_OS)
 import Foreign.C.Types (CInt (..))
 import Foreign.Marshal.Alloc (alloca, allocaBytes)
@@ -296,55 +298,55 @@ withQuerySlot env action = case srvQuerySlots env of
 -- | 连接线程：异常写到 stderr
 reportConnection :: ServerEnv -> Socket -> Bool -> IO ()
 reportConnection env conn localRoot = do
-    outcome <- try (serveConnection env conn localRoot) :: IO (Either IOException ())
+    outcome <- try (serveConnection env conn localRoot `finally` close conn) :: IO (Either IOException ())
     case outcome of
-        Left err -> hPutStrLn stderr ("connection failed: " ++ show err)
-        Right () -> pure ()
+        Left err | not (isEOFError err) -> hPutStrLn stderr ("connection error: " ++ show err)
+        _ -> pure ()
 
 -- | 一个连接一个会话：一行一条 JSON，读到 EOF 就收工
 serveConnection :: ServerEnv -> Socket -> Bool -> IO ()
 serveConnection env conn localRoot = do
-    h <- socketToHandle conn ReadWriteMode
-    hSetBuffering h LineBuffering
-    hSetNewlineMode h noNewlineTranslation
     entry <- newLiveEntry
-    unregister <- registerConnection (srvLive env) entry
-    session <- newSessionWith (srvBackend env) (srvRootName env) (srvSettingsFile env) (void . dropConnectionsOf (srvLive env))
-    outcome <- try (loop h session entry localRoot BSC.empty `finally` (closeSession session `finally` unregister)) :: IO (Either IOException ())
-    case outcome of
-        Left err | not (isEOFError err) -> hPutStrLn stderr ("connection error: " ++ show err)
-        _ -> pure ()
-    void (try (hClose h) :: IO (Either IOException ()))
+    oversized <- bracket (registerConnection (srvLive env) entry) id $ \_ ->
+        bracket openSession closeSession $ \session -> loop session entry BSC.empty
+    -- 先释放事务和锁。半关闭后最多用 100 毫秒丢弃在途数据，避免未读字节触发重置。
+    when oversized $ do
+        shutdown conn ShutdownSend
+        void (timeout 100000 drain)
   where
-    -- \| 逐行读请求并应答
-    loop h session entry localRoot pending = do
-        frame <- readConnectionFrame env session h pending
+    -- \| 建立当前连接的会话
+    openSession = newSessionWith (srvBackend env) (srvRootName env) (srvSettingsFile env) (void . dropConnectionsOf (srvLive env))
+    -- \| 分块丢弃超限后的输入，直到对端关闭
+    drain = do
+        bytes <- recv conn 4096
+        unless (BSC.null bytes) drain
+    -- \| 逐行应答，返回是否因超限而结束
+    loop session entry pending = do
+        frame <- readConnectionFrame env session conn pending
         case frame of
-            Left (code, message) -> send h (RespError code message)
-            Right Nothing -> send h (RespError "too_large" "request line too large")
+            Left (code, message) -> send (RespError code message) >> pure False
+            Right Nothing -> send (RespError "too_large" "request line too large") >> pure True
             Right (Just (cleaned, remaining)) -> case decodeRequest cleaned of
-                Left message -> send h (RespError "bad_request" message) >> loop h session entry localRoot remaining
+                Left message -> send (RespError "bad_request" message) >> loop session entry remaining
                 Right request -> do
                     expired <- readIORef (leDropped entry)
                     if expired
-                        then send h (RespError "unauthorized" "session was dropped by an account change")
+                        then send (RespError "unauthorized" "session was dropped by an account change") >> pure False
                         else do
                             (response, keepGoing) <- dispatch env session entry localRoot request
-                            send h response
-                            when keepGoing $ loop h session entry localRoot remaining
-    -- \| 发一条响应并冲缓冲
-    send h response = do
-        BLC.hPutStr h (encodeResponse response <> "\n")
-        hFlush h
+                            send response
+                            if keepGoing then loop session entry remaining else pure False
+    -- \| 完整发送响应和换行
+    send response = sendAll conn (encodeResponse response <> "\n")
 
 -- | 在读取下一帧时执行连接和事务的空闲上限
-readConnectionFrame :: ServerEnv -> Session -> Handle -> BSC.ByteString -> IO (Either (Text, Text) (Maybe (BSC.ByteString, BSC.ByteString)))
-readConnectionFrame env session handle pending = do
+readConnectionFrame :: ServerEnv -> Session -> Socket -> BSC.ByteString -> IO (Either (Text, Text) (Maybe (BSC.ByteString, BSC.ByteString)))
+readConnectionFrame env session conn pending = do
     transaction <- transactionTimeout session (scTransactionIdle config) (scTransactionMax config)
     let limits =
             [(micros, ("transaction_expired", "transaction expired; connection closed and transaction rolled back")) | Just micros <- [transaction]]
                 ++ [(secondsToMicroseconds (scConnectionIdle config), ("connection_timeout", "connection idle timeout")) | scConnectionIdle config > 0]
-        action = readRequestLine handle (scMaxMessage config) pending
+        action = readRequestLine conn (scMaxMessage config) pending
     case limits of
         [] -> Right <$> action
         _ -> do
@@ -359,8 +361,8 @@ secondsToMicroseconds :: Int -> Int
 secondsToMicroseconds seconds = fromInteger (min (toInteger (maxBound :: Int)) (toInteger seconds * 1000000))
 
 -- | 限长读取一行并保留后续帧
-readRequestLine :: Handle -> Int -> BSC.ByteString -> IO (Maybe (BSC.ByteString, BSC.ByteString))
-readRequestLine handle limit = collect [] 0
+readRequestLine :: Socket -> Int -> BSC.ByteString -> IO (Maybe (BSC.ByteString, BSC.ByteString))
+readRequestLine conn limit = collect [] 0
   where
     -- \| 按块读取至换行、超限或 EOF
     collect parts total bytes = case BSC.elemIndex '\n' bytes of
@@ -368,11 +370,11 @@ readRequestLine handle limit = collect [] 0
         Nothing
             | used > limit && (used - limit > 1 || BSC.null bytes || BSC.last bytes /= '\r') -> pure Nothing
             | otherwise -> do
-                next <- BSC.hGetSome handle 4096
+                next <- recv conn 4096
                 if BSC.null next
                     then
                         if used == 0
-                            then ioError (mkIOError eofErrorType "read request" (Just handle) Nothing)
+                            then ioError (mkIOError eofErrorType "read request" Nothing Nothing)
                             else finish (bytes : parts) BSC.empty
                     else collect (bytes : parts) used next
           where
