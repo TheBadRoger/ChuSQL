@@ -43,9 +43,58 @@ struct Server {
     page_lsn: AtomicU64,
     mvcc: crate::mvcc::Mvcc,
     generations: RwLock<HashMap<String, String>>,
+    migrations: Mutex<HashMap<String, MigrationDelta>>,
     retired: Mutex<Vec<(u64, Vec<PathBuf>)>>,
     #[cfg(test)]
     migration_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
+    commit_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
+}
+
+/// 只缓存复制期间的小批量写入，大批改写改用最新快照。
+#[derive(Default)]
+struct MigrationDelta {
+    ops: Vec<WalOp>,
+    size: usize,
+    rebuild: bool,
+}
+
+impl MigrationDelta {
+    /// 按提交顺序记录目标表变化，限制暂存行数
+    fn record(&mut self, op: &WalOp) {
+        const LIMIT: usize = 4096;
+        if self.rebuild {
+            return;
+        }
+        self.size += match op {
+            WalOp::Insert { .. } => 1,
+            WalOp::InsertBatch { rows, .. } => rows.len().max(1),
+            WalOp::DeleteKeys { keys, .. } => keys.len().max(1),
+            WalOp::Migrate { .. } => return,
+            _ => LIMIT + 1,
+        };
+        if self.size > LIMIT {
+            self.rebuild = true;
+            self.ops.clear();
+        } else {
+            self.ops.push(op.clone());
+        }
+    }
+
+    /// 在影子堆按原顺序回放增删
+    fn replay(self, shadow: &mut HeapTable) -> std::io::Result<()> {
+        for op in self.ops {
+            match op {
+                WalOp::Insert { row, .. } => shadow.insert_row(&row)?,
+                WalOp::InsertBatch { rows, .. } => shadow.insert_rows(&rows)?,
+                WalOp::DeleteKeys { keys, .. } => {
+                    shadow.delete_by_keys(&keys)?;
+                }
+                _ => return Err(std::io::Error::other("invalid migration delta")),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -177,9 +226,12 @@ impl Server {
             page_lsn: AtomicU64::new(0),
             mvcc,
             generations: RwLock::new(generations),
+            migrations: Mutex::new(HashMap::new()),
             retired: Mutex::new(Vec::new()),
             #[cfg(test)]
             migration_barrier: Mutex::new(None),
+            #[cfg(test)]
+            commit_barrier: Mutex::new(None),
         })
     }
 
@@ -796,16 +848,93 @@ impl Server {
         Ok(())
     }
 
-    /// 事务提交：一组写操作加一个提交标记，一次落盘
-    ///
-    /// 组里每条都过 `validate_op`，跟单条写一致；调用方 `dispatch` 已经持有
-    /// `gate.write`，因此整批对外原子可见。崩在提交标记之前，这组记录在恢复
-    /// 时整组丢弃；崩在标记之后，逐条按「是否已生效」补写。
-    fn apply_transaction(&self, ops: &[StorageOp]) -> std::io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap();
+    /// 持门后复查是否需要恢复
+    fn check_recovery(&self) -> std::io::Result<()> {
         if self.recovery_required.load(Ordering::Acquire) {
             return Err(std::io::Error::other("storage recovery required"));
         }
+        Ok(())
+    }
+
+    /// 共享门内串行归并版本日志，避免占用独占门
+    fn prepare_snapshot(&self) -> std::io::Result<()> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| std::io::Error::other("write lock poisoned"))?;
+        self.mvcc.prepare_snapshot()
+    }
+
+    /// 共享门内预检，独占发布前复核提交点和写集
+    fn apply_transaction(
+        &self,
+        ops: &[StorageOp],
+        commit: Option<(&str, &str)>,
+    ) -> std::io::Result<()> {
+        use std::io::Error;
+        let (lsn, staged, mut prepared) = {
+            let _read = self
+                .gate
+                .read()
+                .map_err(|_| Error::other("storage read gate poisoned"))?;
+            self.check_recovery()?;
+            let staged = if let Some((token, checkpoint)) = commit {
+                if self.domain_checkpoint()? != checkpoint {
+                    return Err(Error::other("serialization_failure: commit point changed"));
+                }
+                Some(self.mvcc.commit_ops(token)?)
+            } else {
+                None
+            };
+            let prepared = self.prepare_transaction(staged.as_deref().unwrap_or(ops))?;
+            if !prepared.is_empty() {
+                self.prepare_snapshot()?;
+            }
+            (self.page_lsn.load(Ordering::Acquire), staged, prepared)
+        };
+        #[cfg(test)]
+        pause_before_publish(&self.commit_barrier);
+        let _write = self
+            .gate
+            .write()
+            .map_err(|_| Error::other("storage write gate poisoned"))?;
+        self.check_recovery()?;
+        if let Some((token, checkpoint)) = commit {
+            if self.domain_checkpoint()? != checkpoint {
+                return Err(Error::other("serialization_failure: commit point changed"));
+            }
+            let current = self.mvcc.commit_ops(token)?;
+            if !staged.is_some_and(|old| Arc::ptr_eq(&old, &current)) {
+                return Err(Error::other(
+                    "serialization_failure: transaction plan changed",
+                ));
+            }
+        } else if self.page_lsn.load(Ordering::Acquire) != lsn {
+            // 无快照令牌的直接写入按最新状态重做预检。
+            prepared = self.prepare_transaction(ops)?;
+        }
+        if commit.is_none() || !prepared.is_empty() {
+            let _guard = self
+                .write_lock
+                .lock()
+                .map_err(|_| Error::other("write lock poisoned"))?;
+            if let Err(error) = self.publish_group(&prepared) {
+                if self.recovery_required.load(Ordering::Acquire) {
+                    self.mvcc.fail_all()?;
+                }
+                return Err(error);
+            }
+        }
+        if let Some((token, _)) = commit {
+            self.mvcc.finish(token)?;
+            drop(_write);
+            self.collect_retired()?;
+        }
+        Ok(())
+    }
+
+    /// 规范化事务写集并预检行、索引和冲突
+    fn prepare_transaction(&self, ops: &[StorageOp]) -> std::io::Result<Vec<WalOp>> {
         let mut wal_ops = Vec::with_capacity(ops.len());
         for op in ops {
             let table = match op {
@@ -837,7 +966,8 @@ impl Server {
             self.validate_op(&wal_op)?;
             wal_ops.push(wal_op);
         }
-        self.group_via_wal(&wal_ops)
+        self.validate_group(&wal_ops)?;
+        Ok(wal_ops)
     }
 
     /// 按操作顺序预检新插入身份键冲突
@@ -909,11 +1039,14 @@ impl Server {
         Ok(())
     }
 
-    /// 一组操作加提交标记落盘，成功后把检查点推到这条提交
-    ///
-    /// 检查点写在这组数据和字典都刷盘之后，含义是「LSN 到此为止的改动都已落盘」；
-    /// 写完再按这个边界丢掉日志前缀，中途崩掉只会留下更长的日志，不会少数据。
+    /// 预检并提交同一写门内准备的操作
     fn group_via_wal(&self, ops: &[WalOp]) -> std::io::Result<()> {
+        self.validate_group(ops)?;
+        self.publish_group(ops)
+    }
+
+    /// 验证元组、索引键大小及身份键唯一性
+    fn validate_group(&self, ops: &[WalOp]) -> std::io::Result<()> {
         for op in ops {
             let (table, rows) = match op {
                 WalOp::Insert { table, row } => (table, std::slice::from_ref(row)),
@@ -946,7 +1079,11 @@ impl Server {
                 }
             }
         }
-        self.validate_insert_ids(ops)?;
+        self.validate_insert_ids(ops)
+    }
+
+    /// 发布已预检的写集，数据与版本同步后推进检查点
+    fn publish_group(&self, ops: &[WalOp]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.cfg.data_dir)?;
         let wal = &self.wal;
         let mut ops = std::borrow::Cow::Borrowed(ops);
@@ -1080,24 +1217,46 @@ impl Server {
         for op in ops.iter() {
             self.apply_op(op, &mut deleted)?;
         }
-        for op in ops.iter() {
-            self.flush_op_tables(op)?;
+        if matches!(ops.as_ref(), [WalOp::Migrate { .. }]) {
+            // 影子堆和索引已同步，目录已落盘，逻辑行不变。
+            self.mvcc.publish_compaction(commit_lsn)?;
+        } else {
+            for op in ops.iter() {
+                self.flush_op_tables(op)?;
+            }
+            // 普通数据操作已逐表同步，目录和账号操作保留完整刷盘。
+            if !ops.iter().all(|op| {
+                matches!(
+                    op,
+                    WalOp::Insert { .. }
+                        | WalOp::InsertBatch { .. }
+                        | WalOp::DeleteKeys { .. }
+                        | WalOp::ReplaceAll { .. }
+                )
+            }) {
+                self.flush_all_tables()?;
+            }
+            self.publish_changed_mvcc(commit_lsn, &ops, &deleted)?;
         }
-        // 普通数据操作已逐表同步，目录和账号操作保留完整刷盘。
-        if !ops.iter().all(|op| {
-            matches!(
-                op,
-                WalOp::Insert { .. }
-                    | WalOp::InsertBatch { .. }
-                    | WalOp::DeleteKeys { .. }
-                    | WalOp::ReplaceAll { .. }
-            )
-        }) {
-            self.flush_all_tables()?;
-        }
-        self.publish_changed_mvcc(commit_lsn, &ops, &deleted)?;
         wal.write_checkpoint(commit_lsn)?;
         wal.truncate_before(commit_lsn)?;
+        let mut migrations = self
+            .migrations
+            .lock()
+            .map_err(|_| std::io::Error::other("migration lock poisoned"))?;
+        if !migrations.is_empty() {
+            for op in ops.iter() {
+                if let Some(delta) = op.table().and_then(|table| migrations.get_mut(table)) {
+                    delta.record(op);
+                } else if matches!(op, WalOp::Accounts { .. }) {
+                    for (table, delta) in migrations.iter_mut() {
+                        if crate::protocol::PRIVILEGE_TABLES.contains(&table.as_str()) {
+                            delta.record(op);
+                        }
+                    }
+                }
+            }
+        }
         self.recovery_required.store(false, Ordering::Release);
         log_debug!(core, "WAL committed group at LSN {}", commit_lsn);
         Ok(())
@@ -1658,17 +1817,15 @@ impl Server {
         self.write_via_wal(op)
     }
 
-    /// 复制影子堆并在短写门内追平后发布
+    /// 固定目标表版本，与增量登记共用同一提交点
     fn online_compact(&self, table: &str) -> std::io::Result<()> {
         use std::io::Error;
-        let (schema, rows, source, token) = {
+        let (schema, snapshot, columns) = {
             let _gate = self
                 .gate
                 .write()
                 .map_err(|_| Error::other("storage gate poisoned"))?;
-            if self.recovery_required.load(Ordering::Acquire) {
-                return Err(Error::other("storage recovery required"));
-            }
+            self.check_recovery()?;
             self.ensure_mvcc()?;
             let schema = self
                 .catalog
@@ -1677,14 +1834,39 @@ impl Server {
                 .describe(table)
                 .cloned()
                 .ok_or_else(|| Error::other("unknown table"))?;
-            let (token, tables, _) = self.mvcc.begin(self.catalog_schemas(), false)?;
-            let rows = tables
-                .into_iter()
-                .find(|(name, _)| name == table)
-                .map(|(_, rows)| rows)
-                .ok_or_else(|| Error::other("migration snapshot missing"))?;
-            (schema.clone(), rows, schema.file_generation, token)
+            let snapshot = self.mvcc.table_snapshot(schema.object_id)?;
+            let columns = self.index_columns(table);
+            let mut migrations = self
+                .migrations
+                .lock()
+                .map_err(|_| Error::other("migration lock poisoned"))?;
+            if migrations.contains_key(table) {
+                return Err(Error::other(
+                    "serialization_failure: migration already running",
+                ));
+            }
+            migrations.insert(table.to_owned(), MigrationDelta::default());
+            (schema, snapshot, columns)
         };
+        let result = self.copy_and_switch(table, schema, snapshot, columns);
+        self.migrations
+            .lock()
+            .map_err(|_| Error::other("migration lock poisoned"))?
+            .remove(table);
+        result?;
+        self.collect_retired()
+    }
+
+    /// 在门外复制与追平，复查源代次后发布
+    fn copy_and_switch(
+        &self,
+        table: &str,
+        schema: crate::catalog::TableSchema,
+        snapshot: crate::mvcc::TableSnapshot,
+        columns: Vec<String>,
+    ) -> std::io::Result<()> {
+        use std::io::Error;
+        let source = schema.file_generation;
         let target = format!(
             "{:032x}",
             std::time::SystemTime::now()
@@ -1694,7 +1876,6 @@ impl Server {
         );
         let prefix = format!("{table}.g{target}");
         let path = self.cfg.data_dir.join(format!("{prefix}.db"));
-        let columns = self.index_columns(table);
         let indexes: Vec<_> = columns
             .iter()
             .map(|column| {
@@ -1708,6 +1889,10 @@ impl Server {
                 )
             })
             .collect();
+        let mut publishing = false;
+        if path.exists() || indexes.iter().any(|(_, file)| file.exists()) {
+            return Err(Error::other("migration target already exists"));
+        }
         let result = (|| {
             let mut shadow = HeapTable::open_with_indexes(
                 &path,
@@ -1716,96 +1901,130 @@ impl Server {
                 self.cfg.btree_order,
                 self.cfg.pool_size,
             )?;
-            let mut positions = Vec::with_capacity(rows.len());
-            for row in &rows {
-                positions.push(shadow.insert_row_returning_position(row)?);
-            }
-            shadow.flush()?;
-            #[cfg(test)]
-            if let Some(barrier) = self
-                .migration_barrier
-                .lock()
-                .map_err(|_| Error::other("migration barrier poisoned"))?
-                .take()
-            {
-                barrier.wait();
-                barrier.wait();
-            }
-
-            let _gate = self
-                .gate
-                .write()
-                .map_err(|_| Error::other("storage gate poisoned"))?;
-            if self.recovery_required.load(Ordering::Acquire) {
-                return Err(Error::other("storage recovery required"));
-            }
-            let current = self
-                .catalog
-                .lock()
-                .map_err(|_| Error::other("catalog lock poisoned"))?
-                .describe(table)
-                .cloned()
-                .ok_or_else(|| Error::other("serialization_failure: migration table removed"))?;
-            if current.object_id != schema.object_id
-                || current.schema_version != schema.schema_version
-                || current.file_generation != source
-                || current
-                    .indexes
-                    .iter()
-                    .map(|i| &i.column)
-                    .collect::<Vec<_>>()
-                    != schema.indexes.iter().map(|i| &i.column).collect::<Vec<_>>()
-            {
-                return Err(Error::other(
-                    "serialization_failure: migration schema changed",
-                ));
-            }
-            let latest = self.with_existing_table(table, |heap| heap.scan())?;
-            // 保留最新行集的有序前缀，其余按最新顺序追加。
-            let mut kept = HashSet::new();
-            let mut cursor = 0;
-            let mut prefix_len = 0;
-            for row in &latest {
-                let Some(offset) = rows[cursor..].iter().position(|old| old == row) else {
-                    break;
-                };
-                cursor += offset;
-                kept.insert(cursor);
-                cursor += 1;
-                prefix_len += 1;
-            }
-            for (index, (page, slot)) in positions.into_iter().enumerate() {
-                if !kept.contains(&index) {
-                    shadow.delete_at(page, slot)?;
-                }
-            }
-            for row in &latest[prefix_len..] {
+            shadow.set_lsn(snapshot.csn);
+            for row in snapshot.rows() {
                 shadow.insert_row(row)?;
             }
-            shadow.set_lsn(self.mvcc.csn()?);
+            drop(snapshot);
             shadow.flush()?;
-            drop(shadow);
             #[cfg(unix)]
             std::fs::File::open(&self.cfg.data_dir)?.sync_all()?;
+            {
+                let _read = self
+                    .gate
+                    .read()
+                    .map_err(|_| Error::other("storage read gate poisoned"))?;
+                self.check_recovery()?;
+                self.prepare_snapshot()?;
+            }
+            #[cfg(test)]
+            pause_before_publish(&self.migration_barrier);
+
+            let mut rounds = 0;
+            let _gate = loop {
+                let gate = self
+                    .gate
+                    .write()
+                    .map_err(|_| Error::other("storage gate poisoned"))?;
+                self.check_recovery()?;
+                let catalog = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| Error::other("catalog lock poisoned"))?;
+                let current = catalog.describe(table).ok_or_else(|| {
+                    Error::other("serialization_failure: migration table removed")
+                })?;
+                if current.object_id != schema.object_id
+                    || current.schema_version != schema.schema_version
+                    || current.file_generation != source
+                    || current
+                        .indexes
+                        .iter()
+                        .map(|i| &i.column)
+                        .ne(schema.indexes.iter().map(|i| &i.column))
+                {
+                    return Err(Error::other(
+                        "serialization_failure: migration schema changed",
+                    ));
+                }
+                drop(catalog);
+                let csn = self.mvcc.csn()?;
+                if self.wal.read_checkpoint()?.unwrap_or(0) != csn {
+                    return Err(Error::other(
+                        "serialization_failure: migration commit point changed",
+                    ));
+                }
+                let delta = {
+                    let mut migrations = self
+                        .migrations
+                        .lock()
+                        .map_err(|_| Error::other("migration lock poisoned"))?;
+                    std::mem::take(
+                        migrations
+                            .get_mut(table)
+                            .ok_or_else(|| Error::other("migration missing"))?,
+                    )
+                };
+                if delta.size == 0 {
+                    break gate;
+                }
+                shadow.set_lsn(csn);
+                // 持续写入时只允许最后一小批在门内完成。
+                if rounds >= 3 && delta.size <= 64 {
+                    delta.replay(&mut shadow)?;
+                    shadow.flush()?;
+                    break gate;
+                }
+                if rounds >= 8 {
+                    return Err(Error::other(
+                        "serialization_failure: migration cannot catch up",
+                    ));
+                }
+                let reload = if delta.rebuild {
+                    Some(self.mvcc.table_snapshot(schema.object_id)?)
+                } else {
+                    None
+                };
+                drop(gate);
+                if let Some(snapshot) = reload {
+                    shadow.replace_all(&[])?;
+                    for row in snapshot.rows() {
+                        shadow.insert_row(row)?;
+                    }
+                } else {
+                    delta.replay(&mut shadow)?;
+                }
+                shadow.flush()?;
+                rounds += 1;
+            };
+            shadow.set_hidden_columns(schema.dropped_columns.into_iter().collect());
             let mut old = vec![self.table_path(table)];
             old.extend(columns.iter().map(|column| self.index_path(table, column)));
+            publishing = true;
             self.write_via_wal(WalOp::Migrate {
                 table: table.to_owned(),
                 object_id: schema.object_id,
                 source,
                 target,
             })?;
+            self.tables
+                .lock()
+                .map_err(|_| Error::other("table lock poisoned"))?
+                .insert(table.to_owned(), Arc::new(Mutex::new(shadow)));
             self.retired
                 .lock()
                 .map_err(|_| Error::other("retired file lock poisoned"))?
                 .push((self.mvcc.csn()?, old));
             Ok(())
         })();
-        let released = self.mvcc.finish(&token);
-        match (result, released) {
-            (Err(error), _) | (Ok(()), Err(error)) => Err(error),
-            (Ok(()), Ok(())) => self.collect_retired(),
+        // 进入 WAL 发布后即使返回错误，也须保留目标供恢复。
+        if result.is_err() && !publishing {
+            crate::page_wal::remove(&path)?;
+            for (_, index) in &indexes {
+                crate::page_wal::remove(index)?;
+            }
         }
+        result
     }
 
     /// 启动恢复完成后删除未发布和退役的文件代次
@@ -1861,11 +2080,14 @@ impl Server {
 
     /// 最老快照越过切换点后回收退役文件
     fn collect_retired(&self) -> std::io::Result<()> {
-        let oldest = self.mvcc.oldest_snapshot()?;
         let mut retired = self
             .retired
             .lock()
             .map_err(|_| std::io::Error::other("retired file lock poisoned"))?;
+        if retired.is_empty() {
+            return Ok(());
+        }
+        let oldest = self.mvcc.oldest_snapshot()?;
         let mut index = 0;
         while index < retired.len() {
             if oldest.is_none_or(|snapshot| snapshot >= retired[index].0) {
@@ -2478,11 +2700,13 @@ impl Server {
             reads,
         } = &req
         {
-            let result = if self.recovery_required.load(Ordering::Acquire) {
-                Err(std::io::Error::other("storage recovery required"))
-            } else {
-                self.mvcc.lock(transaction, ops, reads)
-            };
+            // 发布期间的临时恢复标记需在持门后复查，等行锁前释放门。
+            let result = self
+                .gate
+                .read()
+                .map_err(|_| std::io::Error::other("storage read gate poisoned"))
+                .and_then(|_read| self.check_recovery())
+                .and_then(|()| self.mvcc.lock(transaction, ops, reads));
             return match result {
                 Ok(()) => Response::Ok,
                 Err(error) => Response::Error {
@@ -2512,6 +2736,31 @@ impl Server {
                 Ok(()) => Response::Ok,
                 Err(error) => Response::Error {
                     message: error.to_string(),
+                },
+            };
+        }
+        if let Request::ApplyTransaction { ops } | Request::MvccCommit { ops, .. } = &req {
+            if !req.valid_columns() {
+                return Response::Error {
+                    message: "invalid column name".into(),
+                };
+            }
+            let commit = match &req {
+                Request::MvccCommit {
+                    transaction,
+                    checkpoint,
+                    ..
+                } => Some((transaction.as_str(), checkpoint.as_str())),
+                _ => None,
+            };
+            return match self.apply_transaction(ops, commit) {
+                Ok(()) => Response::Ok,
+                Err(error) => Response::Error {
+                    message: if commit.is_some() {
+                        error.to_string()
+                    } else {
+                        format!("apply_transaction: {error}")
+                    },
                 },
             };
         }
@@ -2649,19 +2898,6 @@ impl Server {
             Request::Ping => {
                 log_debug!(request, "ping");
                 Response::Pong
-            }
-
-            Request::ApplyTransaction { ops } => {
-                log_debug!(request, "apply_transaction ops={}", ops.len());
-                match self.apply_transaction(&ops) {
-                    Ok(()) => Response::Ok,
-                    Err(e) => {
-                        log_warn!(request, "apply_transaction: {}", e);
-                        Response::Error {
-                            message: format!("apply_transaction: {e}"),
-                        }
-                    }
-                }
             }
 
             Request::Scan { table, columns } => {
@@ -2971,39 +3207,10 @@ impl Server {
                     },
                 }
             }
-            Request::MvccCommit {
-                transaction,
-                checkpoint,
-                ..
-            } => {
-                let result = (|| {
-                    if self.domain_checkpoint()? != checkpoint {
-                        return Err(std::io::Error::other(
-                            "serialization_failure: commit point changed",
-                        ));
-                    }
-                    let ops = self.mvcc.commit_ops(&transaction)?;
-                    if !ops.is_empty() {
-                        self.apply_transaction(&ops)?;
-                    }
-                    self.mvcc.finish(&transaction)?;
-                    self.collect_retired()
-                })();
-                if self.recovery_required.load(Ordering::Acquire)
-                    && let Err(error) = self.mvcc.fail_all()
-                {
-                    return Response::Error {
-                        message: error.to_string(),
-                    };
-                }
-                match result {
-                    Ok(()) => Response::Ok,
-                    Err(error) => Response::Error {
-                        message: error.to_string(),
-                    },
-                }
-            }
-            Request::MvccLock { .. } | Request::MvccRollback { .. } => Response::Error {
+            Request::MvccCommit { .. }
+            | Request::ApplyTransaction { .. }
+            | Request::MvccLock { .. }
+            | Request::MvccRollback { .. } => Response::Error {
                 message: "transaction request dispatched under storage gate".into(),
             },
             Request::DatabaseSnapshot { checkpoint } => {
@@ -4346,6 +4553,7 @@ fn concurrent_read(req: &Request) -> bool {
     matches!(
         req,
         Request::DomainSnapshot
+            | Request::MvccPreview { .. }
             | Request::MvccRead { .. }
             | Request::MvccFinishRead { .. }
             | Request::DatabaseSnapshot { .. }
@@ -4774,6 +4982,16 @@ impl Storage {
     }
 }
 
+/// 固定预检或复制结束到独占发布之间的窗口
+#[cfg(test)]
+fn pause_before_publish(slot: &Mutex<Option<Arc<std::sync::Barrier>>>) {
+    let barrier = slot.lock().unwrap().take();
+    if let Some(barrier) = barrier {
+        barrier.wait();
+        barrier.wait();
+    }
+}
+
 #[cfg(test)]
 mod migration_tests {
     use super::*;
@@ -4862,12 +5080,10 @@ mod migration_tests {
         Ok(())
     }
 
-    /// 在影子复制后写入并验证切换与旧快照回收
-    #[test]
-    fn online_migration_catches_writes_and_defers_old_files() -> std::io::Result<()> {
-        let directory = tempfile::tempdir()?;
+    /// 建立可并发写入的测试表
+    fn items_server(path: &std::path::Path) -> std::io::Result<Arc<Server>> {
         let server = Arc::new(Server::new(Config {
-            data_dir: directory.path().into(),
+            data_dir: path.into(),
             ..Config::default()
         })?);
         server.write_via_wal(WalOp::CreateTable {
@@ -4875,6 +5091,150 @@ mod migration_tests {
             columns: vec![],
             object_id: None,
         })?;
+        Ok(server)
+    }
+
+    /// 发布前拒绝过期提交点或被替换的写集
+    #[test]
+    fn prepared_commit_rechecks_checkpoint_and_plan() -> std::io::Result<()> {
+        for restage in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let server = items_server(directory.path())?;
+            let (token, _, _) = server.mvcc.begin(server.catalog_schemas(), false)?;
+            let ops = [StorageOp::Upsert {
+                table: "items".into(),
+                rows: serde_json::from_value(json!([{"id":1}]))?,
+            }];
+            server.mvcc.lock(&token, &ops, &[])?;
+            let request = Request::MvccCommit {
+                transaction: token.clone(),
+                checkpoint: server.domain_checkpoint()?,
+                ops: Vec::new(),
+            };
+            let barrier = Arc::new(Barrier::new(2));
+            *server.commit_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+            let worker = Arc::clone(&server);
+            let commit = std::thread::spawn(move || worker.handle_request(request));
+            barrier.wait();
+            if restage {
+                server.mvcc.lock(&token, &[], &[])?;
+            } else {
+                server.online_compact("items")?;
+            }
+            let checkpoint = server.domain_checkpoint()?;
+            barrier.wait();
+            let response = commit.join().unwrap();
+            assert!(
+                matches!(response, Response::Error {message} if message.starts_with("serialization_failure:"))
+            );
+            assert_eq!(checkpoint, server.domain_checkpoint()?);
+            assert!(
+                server
+                    .with_existing_table("items", |h| h.scan())?
+                    .is_empty()
+            );
+            server.mvcc.finish(&token)?;
+        }
+        Ok(())
+    }
+
+    /// 无快照直接写入在竞争后重查唯一键
+    #[test]
+    fn prepared_insert_rechecks_duplicate_id() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = items_server(directory.path())?;
+        let ops = vec![StorageOp::Upsert {
+            table: "items".into(),
+            rows: serde_json::from_value(json!([{"id":1}]))?,
+        }];
+        let barrier = Arc::new(Barrier::new(2));
+        *server.commit_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+        let worker = Arc::clone(&server);
+        let insert =
+            std::thread::spawn(move || worker.handle_request(Request::ApplyTransaction { ops }));
+        barrier.wait();
+        let row: Row = serde_json::from_value(json!({"id":1,"name":"winner"}))?;
+        server.write_via_wal(WalOp::Insert {
+            table: "items".into(),
+            row: row.clone(),
+        })?;
+        barrier.wait();
+        let response = insert.join().unwrap();
+        assert!(matches!(response, Response::Error {message} if message.contains(DUPLICATE_ID)));
+        assert_eq!(
+            server.with_existing_table("items", |h| h.scan())?,
+            vec![row]
+        );
+        server.online_compact("items")
+    }
+
+    /// 整表替换保留重复行，结构冲突清理未发布代次
+    #[test]
+    fn migration_reloads_replacements_and_rejects_schema_changes() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = items_server(directory.path())?;
+        server.write_via_wal(WalOp::Insert {
+            table: "items".into(),
+            row: serde_json::from_value(json!({"name":"old"}))?,
+        })?;
+        let rows: Vec<Row> =
+            serde_json::from_value(json!([{"name":"b"},{"name":"a"},{"name":"b"}]))?;
+        for change_schema in [false, true] {
+            let original = server.table_path("items");
+            let barrier = Arc::new(Barrier::new(2));
+            *server.migration_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+            let worker = Arc::clone(&server);
+            let migration = std::thread::spawn(move || worker.online_compact("items"));
+            barrier.wait();
+            assert!(server.online_compact("items").is_err());
+            let op = if change_schema {
+                WalOp::CreateIndex {
+                    table: "items".into(),
+                    column: "name".into(),
+                }
+            } else {
+                WalOp::ReplaceAll {
+                    table: "items".into(),
+                    rows: rows.clone(),
+                }
+            };
+            server.write_via_wal(op)?;
+            barrier.wait();
+            let result = migration.join().unwrap();
+            if change_schema {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("migration schema changed")
+                );
+                assert_eq!(original, server.table_path("items"));
+                let heaps = std::fs::read_dir(directory.path())?
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "db"))
+                    .count();
+                assert_eq!(heaps, 1);
+            } else {
+                result?;
+                assert!(!original.exists());
+            }
+            assert_eq!(server.with_existing_table("items", |h| h.scan())?, rows);
+        }
+        server.online_compact("items")?;
+        assert_eq!(
+            server
+                .with_existing_table("items", |h| h.get_all_by_string_key("name", "b"))?
+                .len(),
+            2
+        );
+        Ok(())
+    }
+
+    /// 在影子复制后写入并验证切换与旧快照回收
+    #[test]
+    fn online_migration_catches_writes_and_defers_old_files() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let server = items_server(directory.path())?;
         let initial: Vec<Row> = serde_json::from_value(
             json!([{"id":1,"name":"a"},{"id":2,"name":"b"},{"id":3,"name":"c"}]),
         )?;
@@ -4904,7 +5264,14 @@ mod migration_tests {
         migration.join().unwrap()?;
         assert_ne!(server.table_path("items"), original);
         assert!(original.exists(), "old snapshot must retain retired files");
-        assert_eq!(old[0].1.len(), 3);
+        let (_, pinned) = server.mvcc.read(
+            &token,
+            &["items".into()],
+            &HashMap::new(),
+            None,
+            |_, _, _, _| unreachable!(),
+        )?;
+        assert_eq!(pinned, old);
         assert_eq!(
             server.with_existing_table("items", |heap| heap.scan())?,
             expected
@@ -4928,67 +5295,81 @@ mod migration_tests {
         Ok(())
     }
 
-    /// 提交了文件切换日志但未发布目录时幂等恢复
+    /// 切换各持久化边界中断后只恢复完整代次
     #[test]
-    fn committed_migration_recovers_before_catalog_publication() -> std::io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let config = Config {
-            data_dir: directory.path().into(),
-            ..Config::default()
-        };
-        let server = Server::new(config.clone())?;
-        server.write_via_wal(WalOp::CreateTable {
-            table: "items".into(),
-            columns: vec![],
-            object_id: None,
-        })?;
-        let rows: Vec<Row> = serde_json::from_value(json!([{"id":1,"name":"retained"}]))?;
-        server.write_via_wal(WalOp::InsertBatch {
-            table: "items".into(),
-            rows: rows.clone(),
-        })?;
-        let target = "f".repeat(32);
-        let path = directory.path().join(format!("items.g{target}.db"));
-        let mut shadow = HeapTable::open_with_indexes(
-            &path,
-            &[],
-            config.page_size,
-            config.btree_order,
-            config.pool_size,
-        )?;
-        shadow.replace_all(&rows)?;
-        shadow.flush()?;
-        drop(shadow);
-        let id = server
-            .catalog
-            .lock()
-            .unwrap()
-            .describe("items")
-            .unwrap()
-            .object_id;
-        server.wal.append_group(&[WalOp::Migrate {
-            table: "items".into(),
-            object_id: id,
-            source: String::new(),
-            target: target.clone(),
-        }])?;
-        drop(server);
-        let recovered = Server::new(config.clone())?;
-        recovered.recover_wal()?;
-        recovered.cleanup_generations()?;
-        assert_eq!(recovered.table_path("items"), path);
-        assert_eq!(
-            recovered.with_existing_table("items", |heap| heap.scan())?,
-            rows
-        );
-        assert!(!directory.path().join("items.db").exists());
-        drop(recovered);
-        let again = Server::new(config)?;
-        again.recover_wal()?;
-        assert_eq!(
-            again.with_existing_table("items", |heap| heap.scan())?,
-            rows
-        );
+    fn committed_migration_recovers_at_each_durable_boundary() -> std::io::Result<()> {
+        for stage in 0..=3 {
+            let directory = tempfile::tempdir()?;
+            let config = Config {
+                data_dir: directory.path().into(),
+                ..Config::default()
+            };
+            let server = Server::new(config.clone())?;
+            server.write_via_wal(WalOp::CreateTable {
+                table: "items".into(),
+                columns: vec![],
+                object_id: None,
+            })?;
+            let rows: Vec<Row> = serde_json::from_value(json!([{"id":1,"name":"retained"}]))?;
+            server.write_via_wal(WalOp::InsertBatch {
+                table: "items".into(),
+                rows: rows.clone(),
+            })?;
+            let target = "f".repeat(32);
+            let path = directory.path().join(format!("items.g{target}.db"));
+            let mut shadow = HeapTable::open_with_indexes(
+                &path,
+                &[],
+                config.page_size,
+                config.btree_order,
+                config.pool_size,
+            )?;
+            shadow.replace_all(&rows)?;
+            shadow.flush()?;
+            drop(shadow);
+            let id = server
+                .catalog
+                .lock()
+                .unwrap()
+                .describe("items")
+                .unwrap()
+                .object_id;
+            let switch = WalOp::Migrate {
+                table: "items".into(),
+                object_id: id,
+                source: String::new(),
+                target: target.clone(),
+            };
+            let csn = server.wal.append_group(std::slice::from_ref(&switch))?;
+            if stage >= 1 {
+                server.apply_op(&switch, &mut Vec::new())?;
+            }
+            if stage >= 2 {
+                server.mvcc.publish_compaction(csn)?;
+            }
+            if stage >= 3 {
+                server.wal.write_checkpoint(csn)?;
+            }
+            drop(server);
+            let recovered = Server::new(config.clone())?;
+            recovered.recover_wal()?;
+            recovered.cleanup_generations()?;
+            assert_eq!(recovered.table_path("items"), path);
+            assert_eq!(recovered.mvcc.csn()?, csn);
+            assert_eq!(recovered.wal.read_checkpoint()?, Some(csn));
+            assert_eq!(
+                recovered.with_existing_table("items", |heap| heap.scan())?,
+                rows
+            );
+            assert!(!directory.path().join("items.db").exists());
+            drop(recovered);
+            let again = Server::new(config)?;
+            again.recover_wal()?;
+            assert_eq!(
+                again.with_existing_table("items", |heap| heap.scan())?,
+                rows
+            );
+        }
         Ok(())
     }
 

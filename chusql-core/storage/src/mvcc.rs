@@ -38,6 +38,21 @@ struct History {
     tail: u64,
 }
 
+/// 在线整理只持有目标表的不可变版本。
+pub(crate) struct TableSnapshot {
+    history: Arc<History>,
+    pub(crate) csn: u64,
+}
+
+impl TableSnapshot {
+    /// 按快照行序借用数据，复制期间不持状态锁
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &Row> {
+        visible(&self.history, self.csn)
+            .into_iter()
+            .map(|(_, version)| &version.row)
+    }
+}
+
 impl History {
     /// 从活动版本重建整数键映射，重复键标为不可直达
     fn rebuild_ids(&mut self) {
@@ -743,13 +758,30 @@ impl Mvcc {
         Ok(previous.format != 2 || base_size == 0 || log_size > base_size.max(1024 * 1024))
     }
 
+    /// 快照同步后才允许截断已覆盖的增量
+    fn consolidate(&self, durable: &Durable) -> io::Result<()> {
+        self.persist_snapshot(durable)?;
+        File::create(self.path.with_extension("delta"))?.sync_all()
+    }
+
+    /// 调用方持共享门和写锁，归并时释放状态锁
+    pub(crate) fn prepare_snapshot(&self) -> io::Result<()> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
+        if state.durable.format == 2 && self.needs_snapshot(&state.durable)? {
+            let durable = state.durable.clone();
+            drop(state);
+            self.consolidate(&durable)?;
+        }
+        Ok(())
+    }
+
     /// 追加变更行链并同步，达到快照大小后原子归并
     fn persist(&self, previous: &Durable, durable: &Durable, oldest: u64) -> io::Result<()> {
         if self.needs_snapshot(previous)? {
-            self.persist_snapshot(durable)?;
-            let file = File::create(self.path.with_extension("delta"))?;
-            file.sync_all()?;
-            return Ok(());
+            return self.consolidate(durable);
         }
         let mut tables = BTreeMap::new();
         for (id, history) in &durable.tables {
@@ -940,6 +972,45 @@ impl Mvcc {
         Ok(true)
     }
 
+    /// 为影子堆固定单表版本
+    pub(crate) fn table_snapshot(&self, id: u64) -> io::Result<TableSnapshot> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
+        let history = state
+            .durable
+            .tables
+            .get(&id)
+            .filter(|h| h.live)
+            .ok_or_else(|| io::Error::other("migration snapshot missing"))?;
+        Ok(TableSnapshot {
+            history: Arc::clone(history),
+            csn: state.durable.csn,
+        })
+    }
+
+    /// 物理代次切换只推进提交点，复用逻辑版本
+    pub(crate) fn publish_compaction(&self, csn: u64) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
+        if csn <= state.durable.csn {
+            return Err(io::Error::other("invalid migration commit sequence"));
+        }
+        let mut next = state.durable.clone();
+        next.csn = csn;
+        self.persist(
+            &state.durable,
+            &next,
+            oldest_snapshot(&state).unwrap_or(csn),
+        )?;
+        state.durable = next;
+        self.changed.notify_all();
+        Ok(())
+    }
+
     /// 检查当前版本是否已覆盖提交点
     pub(crate) fn csn(&self) -> io::Result<u64> {
         Ok(self
@@ -1105,6 +1176,7 @@ impl Mvcc {
     }
 
     /// 建立持有版本与结构引用的事务快照
+    #[cfg(test)]
     pub(crate) fn begin(
         &self,
         schemas: Vec<TableSchemaWire>,
@@ -1466,7 +1538,7 @@ impl Mvcc {
 
     /// 提交前复查版本、锁覆盖和串行化读取
     pub(crate) fn commit_ops(&self, token: &str) -> io::Result<Arc<[StorageOp]>> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
@@ -1498,6 +1570,14 @@ impl Mvcc {
             if !tx.held.contains_key(&Key::Table(schema.object_id)) {
                 return Err(io::Error::other("transaction write has no locks"));
             }
+        }
+        if tx.preview.is_none() {
+            let csn = state.durable.csn;
+            state
+                .transactions
+                .get_mut(token)
+                .ok_or_else(|| io::Error::other("transaction missing"))?
+                .preview = Some((csn, Arc::clone(&ops)));
         }
         Ok(ops)
     }
