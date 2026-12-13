@@ -54,7 +54,7 @@ import ChuSQL.Server.Backend (Backend (..), StatementResult (..), applyTransacti
 import ChuSQL.Server.Policy (configurePasswordPolicy)
 import ChuSQL.Server.Privileges (Grant (..), PrivilegeCommand (..), PrivilegeError (..), Privileges, RoleView, affectedAccounts, affectedObject, authorize, authorizeConnect, claimObject, filterTables, listRoleViews, listSelfGrants, newPrivileges, prepareObject, privilegeCommand, reconcileObjects, runPrivilegeCommand)
 import ChuSQL.Server.Security (commitSecurity, databaseSecurity, readSecurity, writeSecurity)
-import Control.Exception (IOException, try)
+import Control.Exception (IOException, mask, onException, try)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bifunctor (first)
@@ -100,19 +100,27 @@ data Session = Session
 -- 查询缓存只比较结构身份，不保留数据或统计签名。
 type QuerySchema = [(String, Maybe TableIdentity, Maybe Word64, [(String, Column)])]
 
--- | 一条会话里的显式事务：开事务时的快照、事务内改到的状态与保存点栈
+-- 单条只读查询由存储复查来源身份，其余事务保留整库对象编号。
+data TransactionScope = QuerySnapshot String | FullSnapshot (Maybe String) [(String, TableIdentity)]
+
+-- | 会话事务的快照、暂存状态与保存点栈
 data Transaction = Transaction
     { txBase :: Database
     , txStaged :: Database
     , txSavepoints :: [(String, Database, [Statement])]
     , txStatements :: [Statement]
-    , txObjects :: [(String, TableIdentity)]
-    , txToken :: Maybe String
+    , txScope :: TransactionScope
     , txSerializable :: Bool
     , txLoaded :: [(String, Maybe [String])]
     , txStarted :: Word64
     , txActivity :: Word64
     }
+
+-- | 内存后端没有存储事务令牌
+txToken :: Transaction -> Maybe String
+txToken transaction = case txScope transaction of
+    QuerySnapshot token -> Just token
+    FullSnapshot token _ -> token
 
 -- | 使用账号、角色与配置策略创建会话
 newSession :: Backend -> Text -> FilePath -> IO Session
@@ -381,8 +389,8 @@ runStatementUnlocked session sql parsed = case parsed of
                     Right () -> do
                         current <- readIORef (ssCurrent session)
                         pure (Right (emptyResult (Just current)))
-    Right BeginTransaction -> beginTransaction session False
-    Right BeginSerializableTransaction -> beginTransaction session True
+    Right BeginTransaction -> beginTransaction session False Nothing
+    Right BeginSerializableTransaction -> beginTransaction session True Nothing
     Right CommitTransaction -> commitTransaction session
     Right RollbackTransaction -> rollbackTransaction session
     Right (Savepoint name) -> savepointTransaction session (T.pack name)
@@ -437,15 +445,16 @@ transactionData statement = case statement of
     Delete{} -> True
     _ -> False
 
--- | 开事务：把当前库整库做一份快照当起点
-beginTransaction :: Session -> Bool -> IO (Either SessionError QueryResult)
-beginTransaction session serializable = do
-    allowed <- sessionConnectAllowed session
-    case allowed of Left err -> pure (Left err); Right () -> beginAuthorized session serializable
+-- | 开事务时仅自动提交查询可限定来源表
+beginTransaction :: Session -> Bool -> Maybe [String] -> IO (Either SessionError QueryResult)
+beginTransaction session serializable sources = do
+    -- 自动提交查询的语句鉴权已先检查 CONNECT。
+    allowed <- if isJust sources then pure (Right ()) else sessionConnectAllowed session
+    case allowed of Left err -> pure (Left err); Right () -> beginAuthorized session serializable sources
 
 -- 在连接权限复核后建立事务快照。
-beginAuthorized :: Session -> Bool -> IO (Either SessionError QueryResult)
-beginAuthorized session serializable = do
+beginAuthorized :: Session -> Bool -> Maybe [String] -> IO (Either SessionError QueryResult)
+beginAuthorized session serializable sources = do
     current <- readIORef (ssCurrent session)
     existing <- readIORef (ssTransaction session)
     case existing of
@@ -456,19 +465,21 @@ beginAuthorized session serializable = do
                 backend <- currentBackend session
                 snapshotResult <-
                     if beConcurrentTransactions backend
-                        then beBeginTransaction backend serializable
+                        then beBeginTransaction backend serializable sources
                         else fmap (fmap (Nothing,)) (beSnapshot backend)
                 case snapshotResult of
                     Left err -> pure (Left (engineErrorCode err))
                     Right (token, db) -> do
-                        objects <- snapshotObjectIds session (map fst db)
-                        case objects of
+                        scope <- case (sources, token) of
+                            (Just _, Just key) -> pure (Right (QuerySnapshot key))
+                            _ -> fmap (FullSnapshot token) <$> snapshotObjectIds session (map fst db)
+                        case scope of
                             Left err -> do
                                 released <- maybe (pure (Right ())) (beRollbackTransaction backend) token
                                 pure (either (Left . engineErrorCode) (const (Left err)) released)
-                            Right ids -> do
+                            Right guard -> do
                                 now <- getMonotonicTimeNSec
-                                writeIORef (ssTransaction session) (Just (Transaction db db [] [] ids token serializable (if isJust token then [] else [(name, Nothing) | (name, _) <- db]) now now))
+                                writeIORef (ssTransaction session) (Just (Transaction db db [] [] guard serializable (if isJust token then [] else [(name, Nothing) | (name, _) <- db]) now now))
                                 pure (Right (emptyResult (Just current)))
 
 -- | 提交：把快照差分交给存储层应用，成功才结束事务
@@ -479,20 +490,36 @@ commitTransaction session = do
     case existing of
         Nothing -> pure (Left (SessionError "query_error" "no transaction in progress"))
         Just transaction -> do
-            connected <- sessionConnectAllowed session
+            connected <- case txScope transaction of
+                QuerySnapshot{} -> pure (Right ())
+                FullSnapshot{} -> sessionConnectAllowed session
             permissions <- mapM (authorized session) (txStatements transaction)
-            identities <- snapshotObjectIds session (map fst (txBase transaction))
-            case connected >> sequence permissions >> identities of
+            case connected >> sequence permissions of
                 Left err -> pure (Left err)
-                Right ids
-                    | ids /= txObjects transaction -> pure (Left (SessionError "serialization_failure" "transaction object identity changed"))
-                    | otherwise -> commitAuthorized session current transaction
+                Right _ -> commitAuthorized session current transaction
 
--- 对象和权限复核后提交事务差分。
+-- | 仅在存储确认结束后清除会话事务
+finishCommit :: Session -> Text -> Either String () -> IO (Either SessionError QueryResult)
+finishCommit session current result = case result of
+    Left err -> pure (Left (engineErrorCode err))
+    Right () -> do
+        writeIORef (ssTransaction session) Nothing
+        pure (Right (emptyResult (Just current)))
+
+-- | 只读查询由存储复查来源，其余事务复查整库身份
 commitAuthorized :: Session -> Text -> Transaction -> IO (Either SessionError QueryResult)
-commitAuthorized session current transaction
-    | Just token <- txToken transaction = commitSecurity (T.unpack current) (commitMvcc session current transaction token)
-    | otherwise = commitLegacy session current transaction
+commitAuthorized session current transaction = case txScope transaction of
+    QuerySnapshot token -> do
+        backend <- currentBackend session
+        beFinishRead backend token >>= finishCommit session current
+    FullSnapshot token expected -> do
+        identities <- snapshotObjectIds session (map fst (txBase transaction))
+        case identities of
+            Left err -> pure (Left err)
+            Right ids
+                | ids /= expected -> pure (Left (SessionError "serialization_failure" "transaction object identity changed"))
+                | Just key <- token -> commitSecurity (T.unpack current) (commitMvcc session current transaction key)
+                | otherwise -> commitLegacy session current transaction
 
 -- 在短提交门内校验最新合并行集并发布版本。
 commitMvcc :: Session -> Text -> Transaction -> String -> IO (Either SessionError QueryResult)
@@ -510,11 +537,7 @@ commitMvcc session current transaction token = do
                 Left err -> pure (Left (SessionError "serialization_failure" (T.pack err)))
                 Right () -> do
                     result <- beCommitTransaction backend token checkpoint
-                    case result of
-                        Left err -> pure (Left (engineErrorCode err))
-                        Right () -> do
-                            writeIORef (ssTransaction session) Nothing
-                            pure (Right (emptyResult (Just current)))
+                    finishCommit session current result
   where
     -- 复用 SQL 最终行集约束，避免存储重复规则。
     validateFinal candidate name = maybe (Left "transaction table missing") (Engine.validateTableRows candidate) (lookup name candidate)
@@ -773,23 +796,25 @@ loadTransaction session statement transaction = case txToken transaction of
 
 -- 自动提交语句同样拥有快照和原子提交边界。
 runAutocommit :: Session -> Statement -> IO (Either SessionError QueryResult)
-runAutocommit session statement = do
-    begun <- beginTransaction session False
+runAutocommit session statement = mask $ \restore -> do
+    let sources = if queryStatement statement then Just (map lastTablePart (queryTables statement)) else Nothing
+    begun <- beginTransaction session False sources
     case begun of
         Left err -> pure (Left err)
-        Right _ -> do
-            executed <- runInTransaction session statement
-            case executed of
-                Left err -> do
-                    rolled <- rollbackTransaction session
-                    pure (const (Left err) =<< rolled)
-                Right rows -> do
-                    committed <- commitTransaction session
-                    case committed of
-                        Right _ -> pure (Right rows)
-                        Left err -> do
-                            rolled <- rollbackTransaction session
-                            pure (const (Left err) =<< rolled)
+        Right _ -> restore execute `onException` closeSession session
+  where
+    -- | 执行或提交失败时归还快照
+    execute = do
+        executed <- runInTransaction session statement
+        case executed of
+            Left err -> abort err
+            Right rows -> do
+                committed <- commitTransaction session
+                either abort (const (pure (Right rows))) committed
+    -- | 回滚失败时优先报告存储错误
+    abort err = do
+        rolled <- rollbackTransaction session
+        pure (rolled >> Left err)
 
 -- 比较事务最终行集，保留原表顺序。
 changedTables :: Database -> Database -> [String]
@@ -797,6 +822,7 @@ changedTables base staged = [name | (name, table) <- staged, fmap tableRows (loo
 
 -- 获取本事务实际修改行的锁并更新读依赖。
 stageMvcc :: Session -> Transaction -> IO (Either SessionError ())
+stageMvcc _ Transaction{txScope = QuerySnapshot{}} = pure (Right ())
 stageMvcc session transaction = case txToken transaction of
     Nothing -> pure (Right ())
     Just token -> do

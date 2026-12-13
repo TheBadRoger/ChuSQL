@@ -2351,6 +2351,143 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         rows <- rowsOf (beStatement alpha "SELECT value FROM items ORDER BY id")
         intColumn "value" rows `shouldBe` [11, 22]
 
+    it "rechecks a revoked wildcard grant before returning rows without listing other databases" $ withIpcStorage $ do
+        base <- ipcBackend
+        seedPrivilegeObjects base
+        let backend = beWithDatabase base "test"
+        mustRun (beStatement backend "INSERT INTO users (id) VALUES (1)")
+        fmap void (beAccounts base (ReqAccountReset "alice" (testPasswordHash "Alice-Secret-1234"))) `shouldReturn` Right ()
+        service <- newPrivileges base
+        runPrivilegeCommand service (Root "root") "test" (GrantPrivilegesCommand ["select"] "*" "alice" False) `shouldReturn` Right ()
+        revoke <- newIORef False
+        -- | 在读取完成后模拟另一权限管理入口撤销授权
+        let tracked current = current
+                { beDatabases = fail "unexpected global catalog enumeration"
+                , beReadTransaction = \token names key -> do
+                    result <- beReadTransaction current token names key
+                    armed <- readIORef revoke
+                    when armed $
+                        runPrivilegeCommand service (Root "root") "test" (RevokePrivilegesCommand ["select"] "*" "alice") `shouldReturn` Right ()
+                    pure result
+                , beWithDatabase = tracked . beWithDatabase current
+                }
+        settings <- tempSettingsPath "read-revoke"
+        session <- newSession (tracked base) "root" settings
+        authenticateSessionCoded session "alice" "Alice-Secret-1234" `shouldReturn` Right ()
+        _ <- mustSql session "USE test"
+        (qrRows <$> mustSql session "SELECT id FROM users") `shouldReturn` [[VInt 1]]
+        writeIORef revoke True
+        result <- runStatementCoded session "SELECT id FROM users"
+        failureCode result `shouldBe` "forbidden"
+        (qrRows <$> mustSql session "SELECT 42") `shouldReturn` [[VInt 42]]
+
+    it "releases a cancelled autocommit snapshot before the session is reused" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT)")
+        started <- newEmptyMVar
+        blocked <- newEmptyMVar
+        finished <- newEmptyMVar
+        -- | 在已有令牌的读取阶段等待取消
+        let tracked backend = backend
+                { beReadTransaction = \token _ _ -> putMVar started token >> takeMVar blocked
+                , beWithDatabase = tracked . beWithDatabase backend
+                }
+        settings <- tempSettingsPath "read-cancel"
+        session <- newSession (tracked alpha) "root" settings
+        _ <- mustSql session "USE alpha"
+        worker <- forkFinally (runStatementCoded session "SELECT id FROM items") (putMVar finished)
+        token <- takeMVar started
+        killThread worker
+        timeout 2000000 (takeMVar finished) >>= (`shouldSatisfy` maybe False isLeftResult)
+        fmap void (beReadTransaction alpha token [] Nothing) `shouldReturn` Left "transaction no longer exists"
+        (qrRows <$> mustSql session "SELECT 42") `shouldReturn` [[VInt 42]]
+
+    it "scopes read-only snapshots to nested sources and their domains without staging writes" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mapM_ (mustRun . beStatement alpha)
+            [ "CREATE DOMAIN label AS VARCHAR(8)"
+            , "CREATE DOMAIN nested AS label"
+            , "CREATE TABLE products (name nested)"
+            , "CREATE TABLE extras (id INT)"
+            , "CREATE TABLE unrelated (id INT)"
+            , "INSERT INTO products (name) VALUES ('abc')"
+            ]
+        snapshots <- newIORef []
+        -- | 记录返回的结构并禁止走写事务入口
+        let tracked backend =
+                backend
+                    { beBeginTransaction = \serializable sources -> do
+                        result <- beBeginTransaction backend serializable sources
+                        case result of
+                            Right (Just token, db) -> modifyIORef' snapshots ((token, map fst db) :)
+                            _ -> expectationFailure "expected a storage snapshot"
+                        pure result
+                    , beStageTransaction = \_ _ _ -> fail "unexpected lock request"
+                    , bePreviewTransaction = \_ _ -> fail "unexpected commit preview"
+                    , beCommitTransaction = \_ _ -> fail "unexpected write commit"
+                    , beWithDatabase = tracked . beWithDatabase backend
+                    }
+        settings <- tempSettingsPath "read-scope"
+        session <- newSession (tracked alpha) "root" settings
+        _ <- mustSql session "USE alpha"
+        (qrRows <$> mustSql session "SELECT 42") `shouldReturn` [[VInt 42]]
+        rows <- mustSql session "SELECT name, (SELECT COUNT(*) FROM extras) AS n FROM alpha.products"
+        qrRows rows `shouldBe` [[VStr "abc", VInt 0]]
+        runStatementCoded session "SELECT 1 / 0 FROM products" >>= (`shouldSatisfy` isLeftResult)
+        captured <- readIORef snapshots
+        let typed = ["__system_domain_label", "__system_domain_nested", "products"]
+        map snd captured `shouldBe` [typed, sort ("extras" : typed), []]
+        forM_ captured $ \(token, _) ->
+            fmap void (beReadTransaction alpha token [] Nothing) `shouldReturn` Left "transaction no longer exists"
+
+    it "rejects a same-name replacement before finishing a read and releases the failed snapshot" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+            create = mustRun (beStatement alpha "CREATE TABLE items (id INT)")
+        create
+        mustRun (beStatement alpha "INSERT INTO items (id) VALUES (1)")
+        captured <- newIORef ""
+        -- | 在结果返回前换掉同名对象
+        let tracked backend = backend
+                { beFinishRead = \token -> do
+                    writeIORef captured token
+                    mustRun (beStatement alpha "DROP TABLE items")
+                    create
+                    beFinishRead backend token
+                , beWithDatabase = tracked . beWithDatabase backend
+                }
+        settings <- tempSettingsPath "read-replace"
+        session <- newSession (tracked alpha) "root" settings
+        _ <- mustSql session "USE alpha"
+        result <- runStatementCoded session "SELECT id FROM items"
+        failureCode result `shouldBe` "serialization_failure"
+        token <- readIORef captured
+        token `shouldNotBe` ""
+        fmap void (beReadTransaction alpha token [] Nothing) `shouldReturn` Left "transaction no longer exists"
+
+    it "retains serializable read dependencies when an explicit transaction starts writing" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT)")
+        mustRun (beStatement alpha "CREATE TABLE actions (id INT)")
+        settings <- tempSettingsPath "read-then-write"
+        session <- newSession alpha "root" settings
+        _ <- mustSql session "USE alpha"
+        _ <- mustSql session "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        _ <- mustSql session "SELECT id FROM items WHERE id = 1"
+        _ <- mustSql session "INSERT INTO actions (id) VALUES (1)"
+        mustRun (beStatement alpha "INSERT INTO items (id) VALUES (1)")
+        result <- runStatementCoded session "COMMIT"
+        failureCode result `shouldBe` "serialization_failure"
+        _ <- mustSql session "ROLLBACK"
+        (qrRows <$> mustSql session "SELECT id FROM actions") `shouldReturn` []
+
     it "reads only the requested snapshot row without caching it as a table" $ withIpcStorage $ do
         base <- ipcBackend
         mustRun (beStatement base "CREATE DATABASE alpha")

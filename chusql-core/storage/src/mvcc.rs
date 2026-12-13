@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::Catalog;
 use crate::heap::{row_key, scalar_int};
 use crate::protocol::{Row, StorageOp, TableSchemaWire};
 
@@ -1229,14 +1230,50 @@ impl Mvcc {
         Ok(oldest_snapshot(&state))
     }
 
+    /// 持库读门复查只读快照的对象身份及结构
+    pub(crate) fn finish_read(&self, token: &str, catalog: &Catalog) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
+        validate(&state, token, false)?;
+        let tx = &state.transactions[token];
+        if !tx.plan.is_empty() || !tx.held.is_empty() {
+            return Err(io::Error::other(
+                "read-only finish rejected transaction with writes",
+            ));
+        }
+        for schema in &tx.schemas {
+            if schema.database_id != catalog.database_id
+                || catalog.describe(&schema.table).is_none_or(|current| {
+                    current.object_id != schema.object_id
+                        || current.schema_version != schema.schema_version
+                        || current.columns != schema.columns
+                })
+            {
+                return Err(io::Error::other(
+                    "serialization_failure: transaction object identity changed",
+                ));
+            }
+        }
+        self.release(&mut state, token);
+        Ok(())
+    }
+
     /// 结束事务并释放全部版本引用和行锁
     pub(crate) fn finish(&self, token: &str) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
+        self.release(&mut state, token);
+        Ok(())
+    }
+
+    /// 移除事务并按剩余快照回收版本、唤醒等待者
+    fn release(&self, state: &mut State, token: &str) {
         state.transactions.remove(token);
-        let oldest = oldest_snapshot(&state).unwrap_or(state.durable.csn);
+        let oldest = oldest_snapshot(state).unwrap_or(state.durable.csn);
         if state.pruned_through != oldest {
             prune_durable(&mut state.durable, oldest);
             state.pruned_through = oldest;
@@ -1245,7 +1282,6 @@ impl Mvcc {
             tx.waiting.remove(token);
         }
         self.changed.notify_all();
-        Ok(())
     }
 
     /// 存储进入恢复封闭时唤醒并中止所有等待者

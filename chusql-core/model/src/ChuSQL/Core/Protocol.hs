@@ -108,7 +108,8 @@ data Request
     | ReqDomainSnapshot
     | ReqDatabaseSnapshot (Maybe String)
     | ReqMvccBegin Bool
-    | ReqMvccBeginLazy Bool
+    | ReqMvccBeginLazy Bool (Maybe [String])
+    | ReqMvccFinishRead String
     | ReqMvccRead String [(String, Maybe [String])] (Maybe Int)
     | ReqMvccLock String [TxnOp] [String]
     | ReqMvccPreview String [String]
@@ -263,7 +264,10 @@ instance ToJSON Request where
             , "rows" .= map rowToJSON rs
             ]
     toJSON (ReqMvccBegin serializable) = object ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable]
-    toJSON (ReqMvccBeginLazy serializable) = object ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable, "tables" .= ([] :: [String])]
+    toJSON (ReqMvccBeginLazy serializable sources) = object $
+        ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable, "tables" .= ([] :: [String])]
+            ++ ["sources" .= names | Just names <- [sources]]
+    toJSON (ReqMvccFinishRead token) = object ["method" .= ("mvcc_finish_read" :: T.Text), "transaction" .= token]
     toJSON (ReqMvccRead token tables pointId) = object $
         [ "method" .= ("mvcc_read" :: T.Text)
         , "transaction" .= token

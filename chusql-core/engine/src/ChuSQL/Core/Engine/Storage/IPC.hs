@@ -478,24 +478,18 @@ instance MonadStorage IPCStorage where
     -- 在存储读门内获取同一版本的完整快照。
     snapshot = IPCStorage $ \env -> fmap (fmap snd) (databaseSnapshot Nothing env)
 
-    -- \| 只问数据字典要结构，设了当前库只留它的表
+    -- | 已选库时只取本库结构，未选库时保留全限定名
     schema = IPCStorage $ \env -> do
-        result <- ask env "all_catalogs" ReqAllCatalog $ \case
-            RespCatalog infos -> Just infos
-            _ -> Nothing
-        pure (fmap (concatMap (visibleTables (envDatabase env))) result)
+        result <- case envDatabase env of
+            Just _ -> doListCatalog env
+            Nothing -> ask env "all_catalogs" ReqAllCatalog $ \case
+                RespCatalog infos -> Just infos
+                _ -> Nothing
+        pure (map bare <$> result)
+      where
+        -- | 组装不带行的表
+        bare info = (tiTable info, Table (tiTable info) (schemaToColumns (tiColumns info)) [] (Just (metaOf info)) (tiIdentity info) (tiSchemaVersion info))
 
 -- | 线上表信息转引擎侧统计
 metaOf :: TableInfo -> TableMeta
 metaOf info = TableMeta (tiRows info) (tiStats info) (tiHistograms info) (tiIndexes info)
-
--- | 没设库名就照单全收；设了库名只收这个库的表，键名去掉库名前缀
-visibleTables :: Maybe String -> TableInfo -> [(String, Table)]
-visibleTables current info
-    | Just db <- current =
-        [bare named | unqualify (Just db) (tiTable info) /= tiTable info]
-    | otherwise = [bare info]
-  where
-    named = info{tiTable = unqualify current (tiTable info)}
-    -- \| 组装成不带行的表
-    bare i = (tiTable i, Table (tiTable i) (schemaToColumns (tiColumns i)) [] (Just (metaOf i)) (tiIdentity i) (tiSchemaVersion i))

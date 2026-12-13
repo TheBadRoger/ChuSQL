@@ -199,10 +199,10 @@ covers source target =
 exists :: Context -> Target -> Bool
 exists env target = any same (contextTargets env)
   where
-    -- 核对数据库或表的稳定编号。
+    -- 已解析的表也能证明所属库的通配授权范围。
     same current =
         targetDatabase current == targetDatabase target
-            && (targetKind target == "tables" && targetKind current == "database" || targetKind current == targetKind target && targetTable current == targetTable target)
+            && (targetKind target == "tables" || targetKind current == targetKind target && targetTable current == targetTable target)
 
 -- 判断身份是否拥有指定对象。
 owns :: Context -> ACL -> Text -> Target -> Bool
@@ -324,10 +324,24 @@ privileges target names =
                 names
             )
 
+-- | 普通鉴权只读身份和授权，迁移与恢复仍需完整目录
+loadForCheck :: Backend -> Catalog -> IO (Either String (Context, Maybe Text, ACL))
+loadForCheck backend catalog = do
+    stored <- readACL backend
+    case stored of
+        Left err -> pure (Left err)
+        Right (previous, Just acl) | null (aclPending acl) -> do
+            identities <- readIdentities catalog
+            members <- readMembers catalog
+            pure $ do
+                env <- Context <$> identities <*> members <*> pure []
+                Right (env, previous, acl)
+        _ -> load backend catalog
+
 -- 检查一组稳定对象上的业务权限。
 objectAuthorize :: Backend -> Catalog -> Principal -> Text -> [(Text, Text)] -> IO (Either String ())
 objectAuthorize backend catalog principal database needed = do
-    loaded <- load backend catalog
+    loaded <- loadForCheck backend catalog
     case loaded of
         Left err -> pure (Left err)
         Right value -> authorizeLoaded backend principal database needed value
@@ -335,7 +349,7 @@ objectAuthorize backend catalog principal database needed = do
 -- 同次鉴权共享权限目录，先检查连接再检查表。
 objectAuthorizeConnected :: Backend -> Catalog -> Principal -> Text -> [(Text, Text)] -> IO (Either String ())
 objectAuthorizeConnected backend catalog principal database needed = do
-    loaded <- load backend catalog
+    loaded <- loadForCheck backend catalog
     case loaded of
         Left err -> pure (Left err)
         Right value -> do
@@ -346,10 +360,11 @@ objectAuthorizeConnected backend catalog principal database needed = do
 
 -- 用同一权限快照复核身份及对象权限。
 authorizeLoaded :: Backend -> Principal -> Text -> [(Text, Text)] -> (Context, Maybe Text, ACL) -> IO (Either String ())
-authorizeLoaded backend principal database needed (env, _, acl) = do
+authorizeLoaded backend principal database needed (env, _, stored) = do
     objects <- mapM (resolve backend database . fst) needed
     pure $ do
         found <- sequence objects
+        let acl = effective env{contextTargets = found} stored
         identity <- roleId env (principalName principal)
         if active env identity then Right () else Left "permission denied: disabled identity"
         case [(name, privilege) | ((name, privilege), target) <- zip needed found, not (allowed env acl identity target privilege False)] of

@@ -2664,6 +2664,51 @@ fn send_raw(c: &mut Conn, line: &str) -> String {
     c.0.request_line(line).trim().to_string()
 }
 
+/// 限定快照不暴露无关表，只读结束拒绝未提交写入
+#[test]
+fn scoped_read_checks_sources_and_refuses_staged_writes() -> Result<(), Box<dyn std::error::Error>>
+{
+    use serde_json::json;
+    let (_server, _data) = start_server();
+    let mut c = connect()?;
+    for table in ["items", "unrelated"] {
+        request_ok(
+            &mut c,
+            json!({"method":"create_table","table":table,"columns":[{"name":"id","ty":"int"}]}),
+        )?;
+    }
+    let snapshot: serde_json::Value = serde_json::from_str(&send(
+        &mut c,
+        r#"{"method":"mvcc_begin","tables":[],"sources":["items","items","__system_users"]}"#,
+    ))?;
+    assert_eq!(snapshot["rows"], json!([["items", []]]));
+    assert_eq!(snapshot["schemas"].as_array().unwrap().len(), 1);
+    let token = &snapshot["transaction"];
+    let outside = json!({"method":"mvcc_read","transaction":token,"tables":["unrelated"]});
+    assert!(send(&mut c, &outside.to_string()).contains("unknown transaction read table"));
+    let finish = json!({"method":"mvcc_finish_read","transaction":token});
+    request_ok(&mut c, finish.clone())?;
+    assert!(send(&mut c, &finish.to_string()).contains("transaction no longer exists"));
+    let writer: serde_json::Value =
+        serde_json::from_str(&send(&mut c, r#"{"method":"mvcc_begin","tables":[]}"#))?;
+    let token = &writer["transaction"];
+    request_ok(
+        &mut c,
+        json!({"method":"mvcc_lock","transaction":token,"ops":[{"op":"upsert","table":"items","rows":[{"id":1}]}]}),
+    )?;
+    let finish = json!({"method":"mvcc_finish_read","transaction":token});
+    assert!(send(&mut c, &finish.to_string()).contains("rejected transaction with writes"));
+    request_ok(
+        &mut c,
+        json!({"method":"mvcc_rollback","transaction":token}),
+    )?;
+    request_ok(
+        &mut c,
+        json!({"method":"insert","table":"items","row":{"id":1}}),
+    )?;
+    Ok(())
+}
+
 /// 只有字典登记的表才算存在，孤儿文件不算
 #[test]
 fn catalog_is_the_only_table_authority() -> std::io::Result<()> {

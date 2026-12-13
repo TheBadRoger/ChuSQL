@@ -65,11 +65,12 @@ data StatementResult = StatementResult
 
 data Backend = Backend
     { beConcurrentTransactions :: Bool
-    , beBeginTransaction :: Bool -> IO (Either String (Maybe String, Database))
+    , beBeginTransaction :: Bool -> Maybe [String] -> IO (Either String (Maybe String, Database))
     , beReadTransaction :: String -> [(String, Maybe [String])] -> Maybe Int -> IO (Either String Database)
     , beStageTransaction :: String -> [TxnOp] -> [String] -> IO (Either String ())
     , bePreviewTransaction :: String -> [String] -> IO (Either String (String, Database))
     , beCommitTransaction :: String -> String -> IO (Either String ())
+    , beFinishRead :: String -> IO (Either String ())
     , beRollbackTransaction :: String -> IO (Either String ())
     , beStatement :: String -> IO (Either String StatementResult)
     , beCatalog :: IO (Either String [TableInfo])
@@ -104,12 +105,16 @@ ipcBackend = do
     let backend current =
             Backend
                 { beConcurrentTransactions = True
-                , beBeginTransaction = \serializable -> do
-                    response <- sendRequest (ReqInDatabase current (ReqMvccBeginLazy serializable))
-                    pure $ case response of
-                        RespMvccSnapshot token infos rows _ -> (,) (Just token) <$> snapshotDatabase infos rows
-                        RespError err -> Left err
-                        _ -> Left "unexpected MVCC begin response"
+                , beBeginTransaction = \serializable sources -> do
+                    response <- sendRequest (ReqInDatabase current (ReqMvccBeginLazy serializable sources))
+                    case response of
+                        RespMvccSnapshot token infos rows _ -> case snapshotDatabase infos rows of
+                            Right db -> pure (Right (Just token, db))
+                            Left err -> do
+                                released <- transactionRequest current (ReqMvccRollback token)
+                                pure (released >> Left err)
+                        RespError err -> pure (Left err)
+                        _ -> pure (Left "unexpected MVCC begin response")
                 , beReadTransaction = \token names pointId -> do
                     response <- sendRequest (ReqInDatabase current (ReqMvccRead token names pointId))
                     pure $ case response of
@@ -124,6 +129,7 @@ ipcBackend = do
                         RespError err -> Left err
                         _ -> Left "unexpected MVCC preview response"
                 , beCommitTransaction = \token checkpoint -> transactionRequest current (ReqMvccCommit token checkpoint)
+                , beFinishRead = transactionRequest current . ReqMvccFinishRead
                 , beRollbackTransaction = transactionRequest current . ReqMvccRollback
                 , beStatement = runIpc current
                 , beCatalog = do
@@ -213,11 +219,12 @@ memoryBackendWith :: Bool -> String -> MVar Database -> Backend
 memoryBackendWith trusted name ref =
     Backend
         { beConcurrentTransactions = False
-        , beBeginTransaction = \_ -> fmap (fmap (Nothing,)) (beSnapshot (memoryBackend name ref))
+        , beBeginTransaction = \_ _ -> fmap (fmap (Nothing,)) (beSnapshot (memoryBackend name ref))
         , beReadTransaction = \_ _ _ -> pure (Left "MVCC unavailable for memory backend")
         , beStageTransaction = \_ _ _ -> pure (Left "MVCC unavailable for memory backend")
         , bePreviewTransaction = \_ _ -> pure (Left "MVCC unavailable for memory backend")
         , beCommitTransaction = \_ _ -> pure (Left "MVCC unavailable for memory backend")
+        , beFinishRead = \_ -> pure (Left "MVCC unavailable for memory backend")
         , beRollbackTransaction = \_ -> pure (Left "MVCC unavailable for memory backend")
         , beStatement = \sql -> case parseStatement sql >>= scopeDdl (if trusted then systemDatabaseName else name) of
             Left e -> pure (Left e)

@@ -205,6 +205,11 @@ pub enum Request {
         serializable: bool,
         #[serde(default)]
         tables: Option<Vec<String>>,
+        #[serde(default)]
+        sources: Option<Vec<String>>,
+    },
+    MvccFinishRead {
+        transaction: String,
     },
     MvccRead {
         transaction: String,
@@ -349,6 +354,7 @@ impl Request {
             | Self::MvccPreview { .. }
             | Self::MvccBegin { .. }
             | Self::MvccRead { .. }
+            | Self::MvccFinishRead { .. }
             | Self::MvccLock { .. }
             | Self::MvccCommit { .. }
             | Self::MvccRollback { .. }

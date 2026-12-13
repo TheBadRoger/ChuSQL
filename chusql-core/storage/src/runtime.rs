@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,21 +20,16 @@ use crate::{log_debug, log_error, log_info, log_warn};
 // 进程内存储运行时：Haskell 侧经 ffi.rs 调进来。
 // request_line 的语义等同原来的「一行 JSON 请求 → 一行 JSON 响应」套接字协议。
 
-/// 仅解析类型包装，不把枚举标签当成类型引用
-fn type_uses_domain(mut ty: &str, name: &str) -> bool {
-    while let Some(body) = ty
-        .strip_prefix("domain(")
-        .and_then(|body| body.strip_suffix(')'))
-    {
-        let Some((domain, base)) = body.split_once(',') else {
-            return false;
-        };
-        if domain == name {
-            return true;
-        }
+/// 按外到内的顺序列出领域类型及其基类型
+fn domain_layers(mut ty: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        let (name, base) = ty
+            .strip_prefix("domain(")?
+            .strip_suffix(')')?
+            .split_once(',')?;
         ty = base;
-    }
-    false
+        Some((name, base))
+    })
 }
 
 struct Server {
@@ -751,7 +746,7 @@ impl Server {
                     && catalog.all_tables().iter().any(|(_, schema)| {
                         schema.columns.iter().any(|c| {
                             !schema.dropped_columns.contains(&c.name)
-                                && type_uses_domain(&c.ty, name)
+                                && domain_layers(&c.ty).any(|(domain, _)| domain == name)
                         })
                     })
                 {
@@ -2905,27 +2900,42 @@ impl Server {
             Request::MvccBegin {
                 serializable,
                 tables,
+                sources,
             } => {
                 let result = self.ensure_mvcc().and_then(|()| {
-                    let schemas = self.catalog_schemas();
-                    match tables.as_deref() {
-                        None => self.mvcc.begin(schemas.clone(), serializable),
-                        selected => {
-                            self.mvcc
-                                .begin_selected(schemas.clone(), serializable, selected)
-                        }
-                    }
-                    .and_then(|(transaction, rows, _)| {
-                        Ok(Response::MvccSnapshot {
-                            transaction,
-                            schemas,
-                            rows,
-                            checkpoint: self.domain_checkpoint()?,
-                        })
+                    let schemas = match sources {
+                        Some(names) => self.query_schemas(names)?,
+                        None => self.catalog_schemas(),
+                    };
+                    let checkpoint = self.domain_checkpoint()?;
+                    let (transaction, rows, _) = self.mvcc.begin_selected(
+                        schemas.clone(),
+                        serializable,
+                        tables.as_deref(),
+                    )?;
+                    Ok(Response::MvccSnapshot {
+                        transaction,
+                        schemas,
+                        rows,
+                        checkpoint,
                     })
                 });
                 match result {
                     Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
+            Request::MvccFinishRead { transaction } => {
+                let result = self
+                    .catalog
+                    .lock()
+                    .map_err(|_| std::io::Error::other("catalog lock poisoned"))
+                    .and_then(|catalog| self.mvcc.finish_read(&transaction, &catalog))
+                    .and_then(|()| self.collect_retired());
+                match result {
+                    Ok(()) => Response::Ok,
                     Err(error) => Response::Error {
                         message: error.to_string(),
                     },
@@ -3192,23 +3202,42 @@ impl Server {
 
     /// 读取业务及领域目录的完整结构
     fn catalog_schemas(&self) -> Vec<TableSchemaWire> {
-        let c = self.catalog.lock().unwrap();
-        let schemas: Vec<TableSchemaWire> = c
+        let catalog = self.catalog.lock().unwrap();
+        catalog
             .all_tables()
             .into_iter()
             .filter(|(name, _)| !blocked_table(name))
-            .map(|(name, ts)| TableSchemaWire {
-                table: name.to_string(),
-                database_id: c.database_id,
-                object_id: ts.object_id,
-                schema_version: ts.schema_version,
-                columns: ts.columns.clone(),
-                row_count: ts.row_count,
-                indexes: index_wires(ts),
-                stats: stat_wires(ts),
+            .map(|(name, table)| schema_wire(catalog.database_id, name, table))
+            .collect()
+    }
+
+    /// 只按名取来源表和嵌套领域，缺表由语义层报告
+    fn query_schemas(&self, sources: Vec<String>) -> std::io::Result<Vec<TableSchemaWire>> {
+        let catalog = self
+            .catalog
+            .lock()
+            .map_err(|_| std::io::Error::other("catalog lock poisoned"))?;
+        let mut names = BTreeSet::new();
+        for name in sources {
+            if blocked_table(&name) || !names.insert(name.clone()) {
+                continue;
+            }
+            if let Some(table) = catalog.describe(&name) {
+                for column in &table.columns {
+                    for (domain, _) in domain_layers(&column.ty) {
+                        names.insert(format!("__system_domain_{domain}"));
+                    }
+                }
+            }
+        }
+        Ok(names
+            .into_iter()
+            .filter_map(|name| {
+                catalog
+                    .describe(&name)
+                    .map(|table| schema_wire(catalog.database_id, &name, table))
             })
-            .collect();
-        schemas
+            .collect())
     }
 
     /// 在库读门内返回同一提交点的数据与定义
@@ -3679,6 +3708,24 @@ fn require_superuser(accounts: &[Account]) -> std::io::Result<()> {
         Err(std::io::Error::other(
             "the last enabled login superuser cannot be removed",
         ))
+    }
+}
+
+/// 将目录中的表结构与稳定身份编码为快照结构
+fn schema_wire(
+    database_id: u64,
+    name: &str,
+    table: &crate::catalog::TableSchema,
+) -> TableSchemaWire {
+    TableSchemaWire {
+        table: name.to_owned(),
+        database_id,
+        object_id: table.object_id,
+        schema_version: table.schema_version,
+        columns: table.columns.clone(),
+        row_count: table.row_count,
+        indexes: index_wires(table),
+        stats: stat_wires(table),
     }
 }
 
@@ -4271,6 +4318,7 @@ fn concurrent_read(req: &Request) -> bool {
         req,
         Request::DomainSnapshot
             | Request::MvccRead { .. }
+            | Request::MvccFinishRead { .. }
             | Request::DatabaseSnapshot { .. }
             | Request::Scan { .. }
             | Request::ValidateWrite { .. }
