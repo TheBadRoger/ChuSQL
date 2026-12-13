@@ -66,7 +66,7 @@ data StatementResult = StatementResult
 data Backend = Backend
     { beConcurrentTransactions :: Bool
     , beBeginTransaction :: Bool -> IO (Either String (Maybe String, Database))
-    , beReadTransaction :: String -> [(String, Maybe [String])] -> IO (Either String Database)
+    , beReadTransaction :: String -> [(String, Maybe [String])] -> Maybe Int -> IO (Either String Database)
     , beStageTransaction :: String -> [TxnOp] -> [String] -> IO (Either String ())
     , bePreviewTransaction :: String -> [String] -> IO (Either String (String, Database))
     , beCommitTransaction :: String -> String -> IO (Either String ())
@@ -110,8 +110,8 @@ ipcBackend = do
                         RespMvccSnapshot token infos rows _ -> (,) (Just token) <$> snapshotDatabase infos rows
                         RespError err -> Left err
                         _ -> Left "unexpected MVCC begin response"
-                , beReadTransaction = \token names -> do
-                    response <- sendRequest (ReqInDatabase current (ReqMvccRead token names))
+                , beReadTransaction = \token names pointId -> do
+                    response <- sendRequest (ReqInDatabase current (ReqMvccRead token names pointId))
                     pure $ case response of
                         RespDomainSnapshot infos rows _ -> snapshotDatabase infos rows
                         RespError err -> Left err
@@ -214,7 +214,7 @@ memoryBackendWith trusted name ref =
     Backend
         { beConcurrentTransactions = False
         , beBeginTransaction = \_ -> fmap (fmap (Nothing,)) (beSnapshot (memoryBackend name ref))
-        , beReadTransaction = \_ _ -> pure (Left "MVCC unavailable for memory backend")
+        , beReadTransaction = \_ _ _ -> pure (Left "MVCC unavailable for memory backend")
         , beStageTransaction = \_ _ _ -> pure (Left "MVCC unavailable for memory backend")
         , bePreviewTransaction = \_ _ -> pure (Left "MVCC unavailable for memory backend")
         , beCommitTransaction = \_ _ -> pure (Left "MVCC unavailable for memory backend")

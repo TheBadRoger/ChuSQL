@@ -2351,6 +2351,73 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         rows <- rowsOf (beStatement alpha "SELECT value FROM items ORDER BY id")
         intColumn "value" rows `shouldBe` [11, 22]
 
+    it "reads only the requested snapshot row without caching it as a table" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT, name TEXT, age INT)")
+        mustRun (beStatement alpha "INSERT INTO items (id, name, age) VALUES (1, 'one', 21), (2, 'two', 22)")
+        readsSeen <- newIORef []
+        -- | 在存储返回后核对实际行数和列名
+        let tracked backend =
+                backend
+                    { beReadTransaction = \token names pointId -> do
+                        result <- beReadTransaction backend token names pointId
+                        let columns = [sort (map fst row) | Right tables <- [result], (_, table) <- tables, row <- tableRows table]
+                        modifyIORef' readsSeen (++ [(pointId, columns)])
+                        pure result
+                    , beWithDatabase = tracked . beWithDatabase backend
+                    }
+        settings <- tempSettingsPath "snapshot-point"
+        removeIfExists settings
+        session <- newSession (tracked alpha) (T.pack testDatabaseName) settings
+        -- | 执行查询并核对完整结果
+        let check sql rows = (qrRows <$> mustSql session sql) `shouldReturn` rows
+        _ <- mustSql session "USE alpha"
+        check "SELECT i.name FROM items i WHERE i.id = 1" [[VStr "one"]]
+        check "SELECT name FROM items WHERE id = 3" []
+        readIORef readsSeen `shouldReturn` [(Just 1, [["id", "name"]]), (Just 3, [])]
+        _ <- mustSql session "BEGIN"
+        _ <- mustSql session "SAVEPOINT before_point"
+        check "SELECT name FROM items WHERE id = 1" [[VStr "one"]]
+        check "SELECT age FROM items WHERE id = 2" [[VInt 22]]
+        _ <- mustSql session "UPDATE items SET name = 'mine' WHERE id = 2"
+        check "SELECT name FROM items WHERE id = 2" [[VStr "mine"]]
+        _ <- mustSql session "ROLLBACK TO before_point"
+        check "SELECT name FROM items WHERE id = 2" [[VStr "two"]]
+        check "SELECT name FROM items ORDER BY id" [[VStr "one"], [VStr "two"]]
+        _ <- mustSql session "COMMIT"
+        (map fst <$> readIORef readsSeen) `shouldReturn` [Just 1, Just 3, Just 1, Just 2, Nothing]
+        check "SELECT (SELECT COUNT(*) FROM items) AS n FROM items WHERE id = 1" [[VInt 2]]
+
+    it "keeps old point reads across updates, rekeys and delete/reinsert" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT, name TEXT)")
+        mustRun (beStatement alpha "INSERT INTO items (id, name) VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+        settings <- tempSettingsPath "snapshot-point-history"
+        removeIfExists settings
+        session <- newSession alpha (T.pack testDatabaseName) settings
+        _ <- mustSql session "USE alpha"
+        _ <- mustSql session "BEGIN"
+        mustRun (beStatement alpha "UPDATE items SET name = 'changed' WHERE id = 1")
+        mustRun (beStatement alpha "UPDATE items SET id = 4 WHERE id = 2")
+        mustRun (beStatement alpha "DELETE FROM items WHERE id = 3")
+        mustRun (beStatement alpha "INSERT INTO items (id, name) VALUES (3, 'new')")
+        -- | 按快照对照改动前后的键
+        let check key rows = (qrRows <$> mustSql session ("SELECT name FROM items WHERE id = " <> key)) `shouldReturn` rows
+        check "1" [[VStr "one"]]
+        check "2" [[VStr "two"]]
+        check "3" [[VStr "three"]]
+        check "4" []
+        (qrRows <$> mustSql session "SELECT name FROM items ORDER BY id") `shouldReturn` [[VStr "one"], [VStr "two"], [VStr "three"]]
+        _ <- mustSql session "COMMIT"
+        check "1" [[VStr "changed"]]
+        check "2" []
+        check "3" [[VStr "new"]]
+        check "4" [[VStr "two"]]
+
     it "loads snapshot columns on demand and upgrades them across savepoints" $ withIpcStorage $ do
         base <- ipcBackend
         mustRun (beStatement base "CREATE DATABASE alpha")
@@ -2361,9 +2428,9 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         -- \| 切库后继续记录事务实际读取列
         let tracked backend =
                 backend
-                    { beReadTransaction = \token names -> do
+                    { beReadTransaction = \token names pointId -> do
                         modifyIORef' readRequests (++ [names])
-                        beReadTransaction backend token names
+                        beReadTransaction backend token names pointId
                     , beWithDatabase = tracked . beWithDatabase backend
                     }
         settings <- tempSettingsPath "lazy-snapshot-columns"

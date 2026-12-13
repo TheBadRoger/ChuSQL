@@ -173,7 +173,7 @@ struct State {
     durable: Durable,
     transactions: HashMap<String, Transaction>,
     next_transaction: u64,
-    pruned_through: Option<u64>,
+    pruned_through: u64,
 }
 
 pub(crate) struct Mvcc {
@@ -522,6 +522,17 @@ fn validate(state: &State, token: &str, writes: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// 按请求列复制一行快照
+fn project(row: &Row, columns: Option<&[String]>) -> Row {
+    match columns {
+        None => row.clone(),
+        Some(selected) => selected
+            .iter()
+            .filter_map(|column| row.get(column).map(|value| (column.clone(), value.clone())))
+            .collect(),
+    }
+}
+
 impl Mvcc {
     /// 打开版本目录，未提交事务不会跨进程存活
     pub(crate) fn open(directory: &Path) -> io::Result<Self> {
@@ -559,6 +570,9 @@ impl Mvcc {
         {
             return Err(io::Error::other("invalid MVCC version catalog"));
         }
+        // 重启后没有旧事务，先回收残留历史，首次只读提交无需遍历行链。
+        let pruned_through = durable.csn;
+        prune_durable(&mut durable, pruned_through);
         let nonce = format!(
             "{:x}-{}",
             SystemTime::now()
@@ -574,7 +588,7 @@ impl Mvcc {
                 durable,
                 transactions: HashMap::new(),
                 next_transaction: 0,
-                pruned_through: None,
+                pruned_through,
             }),
             changed: Condvar::new(),
         })
@@ -826,7 +840,7 @@ impl Mvcc {
         next.format = 2;
         let oldest = oldest_snapshot(&state).unwrap_or(csn);
         // 新结束的版本在 csn 才能回收，旧快照仍可能保留它们。
-        if state.pruned_through != Some(oldest) || oldest == csn {
+        if state.pruned_through != oldest || oldest == csn {
             prune_durable(&mut next, oldest);
         } else {
             next.tables
@@ -834,7 +848,7 @@ impl Mvcc {
         }
         self.persist(&state.durable, &next, oldest)?;
         state.durable = next;
-        state.pruned_through = Some(oldest);
+        state.pruned_through = oldest;
         self.changed.notify_all();
         Ok(())
     }
@@ -906,7 +920,12 @@ impl Mvcc {
         token: &str,
         names: &[String],
         columns: &HashMap<String, Vec<String>>,
+        point_id: Option<i64>,
+        lookup: impl FnOnce(&str, i64) -> io::Result<Vec<Row>>,
     ) -> io::Result<(Vec<TableSchemaWire>, TableRows)> {
+        if point_id.is_some() && names.len() != 1 {
+            return Err(io::Error::other("point read requires one table"));
+        }
         let state = self
             .state
             .lock()
@@ -926,24 +945,34 @@ impl Mvcc {
                 .tables
                 .get(&schema.object_id)
                 .ok_or_else(|| io::Error::other("transaction history missing"))?;
-            tables.push((
-                name.clone(),
-                visible(history, tx.snapshot)
-                    .into_iter()
-                    .map(|(_, version)| match columns.get(name) {
-                        None => version.row.clone(),
-                        Some(selected) => selected
-                            .iter()
-                            .filter_map(|column| {
-                                version
-                                    .row
-                                    .get(column)
-                                    .map(|value| (column.clone(), value.clone()))
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-            ));
+            let selected = columns.get(name).map(Vec::as_slice);
+            if let Some(id) = point_id {
+                if !schema.columns.iter().any(|column| {
+                    column.name == "id"
+                        && matches!(
+                            column.ty.trim().to_ascii_lowercase().as_str(),
+                            "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8"
+                        )
+                }) {
+                    return Err(io::Error::other("point read requires integer id"));
+                }
+                // 库读门保证发布与堆同步。旧快照不能用当前索引排除历史键。
+                if tx.snapshot == state.durable.csn && history.live {
+                    let schema = schema.clone();
+                    drop(state);
+                    let rows = lookup(name, id)?;
+                    let projected = rows.iter().map(|row| project(row, selected)).collect();
+                    return Ok((vec![schema], vec![(name.clone(), projected)]));
+                }
+            }
+            let rows = visible(history, tx.snapshot)
+                .into_iter()
+                .filter(|(_, version)| {
+                    point_id.is_none_or(|id| version.row.get("id").and_then(scalar_int) == Some(id))
+                })
+                .map(|(_, version)| project(&version.row, selected))
+                .collect();
+            tables.push((name.clone(), rows));
             schemas.push(schema.clone());
         }
         Ok((schemas, tables))
@@ -1208,9 +1237,9 @@ impl Mvcc {
             .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
         state.transactions.remove(token);
         let oldest = oldest_snapshot(&state).unwrap_or(state.durable.csn);
-        if state.pruned_through != Some(oldest) {
+        if state.pruned_through != oldest {
             prune_durable(&mut state.durable, oldest);
-            state.pruned_through = Some(oldest);
+            state.pruned_through = oldest;
         }
         for tx in state.transactions.values_mut() {
             tx.waiting.remove(token);
@@ -1266,6 +1295,46 @@ mod tests {
         }]
     }
 
+    /// 拒绝扫描与历史快照访问当前索引
+    fn no_lookup(_: &str, _: i64) -> io::Result<Vec<Row>> {
+        panic!("unexpected current index lookup")
+    }
+
+    /// 当前快照走索引，历史快照保留改键前的行
+    #[test]
+    fn point_reads_follow_snapshot_and_project_after_matching() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mvcc = Mvcc::open(directory.path())?;
+        mvcc.publish(1, vec![(schema(), rows("a", "b"))])?;
+        let (token, _, _) = mvcc.begin_selected(vec![schema()], false, Some(&[]))?;
+        let names = ["items".into()];
+        let columns = HashMap::from([("items".into(), vec!["name".into()])]);
+        let (_, hit) = mvcc.read(&token, &names, &columns, Some(1), |name, id| {
+            assert_eq!((name, id), ("items", 1));
+            Ok(vec![rows("a", "b").remove(0)])
+        })?;
+        assert_eq!(hit[0].1, [HashMap::from([("name".into(), json!("a"))])]);
+        let (_, miss) = mvcc.read(&token, &names, &columns, Some(3), |_, _| Ok(vec![]))?;
+        assert!(miss[0].1.is_empty());
+        let mut next = rows("new", "b");
+        next[0].insert("id".into(), json!(3));
+        mvcc.publish(2, vec![(schema(), next)])?;
+        assert_eq!(
+            mvcc.read(&token, &names, &columns, Some(1), no_lookup)?.1,
+            hit
+        );
+        assert_eq!(
+            mvcc.read(&token, &names, &columns, Some(3), no_lookup)?.1,
+            miss
+        );
+        mvcc.finish(&token)?;
+        assert!(
+            mvcc.read(&token, &names, &columns, Some(1), no_lookup)
+                .is_err()
+        );
+        Ok(())
+    }
+
     /// 延迟加载仍读取原始快照且投影不改变行数
     #[test]
     fn lazy_reads_keep_snapshot_and_project_columns() -> io::Result<()> {
@@ -1276,7 +1345,7 @@ mod tests {
         assert!(initial[0].1.is_empty());
         mvcc.publish(2, vec![(schema(), rows("aa", "bb"))])?;
         let columns = HashMap::from([("items".to_owned(), vec!["name".to_owned()])]);
-        let (_, projected) = mvcc.read(&token, &["items".into()], &columns)?;
+        let (_, projected) = mvcc.read(&token, &["items".into()], &columns, None, no_lookup)?;
         assert_eq!(
             projected[0].1,
             vec![
@@ -1284,23 +1353,57 @@ mod tests {
                 HashMap::from([("name".into(), json!("b"))])
             ]
         );
-        let (_, complete) = mvcc.read(&token, &["items".into()], &HashMap::new())?;
+        let (_, complete) =
+            mvcc.read(&token, &["items".into()], &HashMap::new(), None, no_lookup)?;
         assert_eq!(complete[0].1, rows("a", "b"));
         let (_, empty) = mvcc.read(
             &token,
             &["items".into()],
             &HashMap::from([("items".into(), Vec::new())]),
+            None,
+            no_lookup,
         )?;
         assert_eq!(empty[0].1.len(), 2);
         assert!(empty[0].1.iter().all(HashMap::is_empty));
         assert!(
-            mvcc.read(&token, &["missing".into()], &HashMap::new())
-                .is_err()
+            mvcc.read(
+                &token,
+                &["missing".into()],
+                &HashMap::new(),
+                None,
+                no_lookup
+            )
+            .is_err()
         );
         mvcc.finish(&token)?;
         assert!(
-            mvcc.read(&token, &["items".into()], &HashMap::new())
+            mvcc.read(&token, &["items".into()], &HashMap::new(), None, no_lookup)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    /// 重启时已过期的版本不留到首次查询回收
+    #[test]
+    fn reopen_reclaims_versions_pinned_by_lost_transactions() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mvcc = Mvcc::open(directory.path())?;
+        mvcc.publish(1, vec![(schema(), rows("a", "b"))])?;
+        mvcc.begin_selected(vec![schema()], false, Some(&[]))?;
+        mvcc.publish(2, vec![(schema(), rows("new", "b"))])?;
+        drop(mvcc);
+        let reopened = Mvcc::open(directory.path())?;
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.pruned_through, 2);
+        assert!(
+            state.durable.tables[&1]
+                .rows
+                .values()
+                .all(|chain| chain.len() == 1)
+        );
+        assert_eq!(
+            visible(&state.durable.tables[&1], 2)[0].1.row["name"],
+            "new"
         );
         Ok(())
     }
@@ -1322,7 +1425,7 @@ mod tests {
                 .map_err(io::Error::other)?;
         assert_eq!(base.csn, 1);
         assert!(directory.path().join("mvcc.delta").metadata()?.len() > 0);
-        let (_, old) = mvcc.read(&token, &["items".into()], &HashMap::new())?;
+        let (_, old) = mvcc.read(&token, &["items".into()], &HashMap::new(), None, no_lookup)?;
         assert_eq!(old[0].1, rows("a", "b"));
         mvcc.finish(&token)?;
         drop(mvcc);

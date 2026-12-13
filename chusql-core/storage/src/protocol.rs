@@ -211,6 +211,8 @@ pub enum Request {
         tables: Vec<String>,
         #[serde(default)]
         columns: HashMap<String, Vec<String>>,
+        #[serde(default)]
+        point_id: Option<i64>,
     },
     MvccLock {
         transaction: String,

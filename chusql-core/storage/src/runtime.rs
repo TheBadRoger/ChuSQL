@@ -2887,7 +2887,12 @@ impl Server {
                 transaction,
                 tables,
                 columns,
-            } => match self.mvcc.read(&transaction, &tables, &columns) {
+                point_id,
+            } => match self
+                .mvcc
+                .read(&transaction, &tables, &columns, point_id, |name, id| {
+                    self.with_existing_table(name, |heap| heap.get_all_by_column_key("id", id))
+                }) {
                 Ok((schemas, rows)) => Response::DomainSnapshot {
                     schemas,
                     rows,

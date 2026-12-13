@@ -611,6 +611,22 @@ spec = do
             )
                 `shouldBe` Left "storage unavailable"
     describe "SQL runtime functions" $ do
+        it "restricts snapshot point keys to direct integer id predicates" $ do
+            -- | 通过正式绑定入口检查快照键
+            let point query = do
+                    db <- sqlCatalog ["CREATE TABLE items (id BIGINT, value INT)", "CREATE TABLE prices (id FLOAT)"]
+                    plan <- parseStatement query >>= Query.bindSnapshotQuery db
+                    Right (Query.queryPoint plan)
+            point "SELECT i.value FROM items i WHERE i.id = -7 LIMIT 1" `shouldBe` Right (Just ("items", -7))
+            point "SELECT * FROM items WHERE id = 0" `shouldBe` Right (Just ("items", 0))
+            mapM_
+                (\query -> point query `shouldBe` Right Nothing)
+                [ "SELECT value FROM items WHERE value = 1"
+                , "SELECT id FROM prices WHERE id = 1"
+                , "SELECT id FROM items WHERE id + 0 = 1"
+                , "SELECT id FROM items WHERE id = value"
+                , "SELECT (SELECT COUNT(*) FROM items) AS n FROM items WHERE id = 1"
+                ]
         it "validates transitive DOMAIN dependencies and ignores unrelated definitions" $ do
             let result = do
                     db <-

@@ -141,24 +141,25 @@ benchPing bench times = do
         times
     unless (hits == times) (ioError (userError "ping failed during benchmark"))
 
--- | 一次点查（走语句，等于把 id 索引那一支也量进去）
-benchLookup :: Bench -> Int -> Int -> IO ()
-benchLookup bench key times = do
-    let sql = printf "SELECT name FROM users WHERE id = %d" key
-    _ <- runSql bench sql
-    t0 <- getMonotonicTime
-    results <- mapM (const (runSql bench sql)) [1 .. times]
-    t1 <- getMonotonicTime
-    let total = t1 - t0
-        hits = length [() | Right result <- results, qrRowCount result > 0]
-    printf
-        "%-38s %8.1f ms %7.3f ms/op (hits %d/%d)\n"
-        ("point lookup by id (statement, over TCP)" :: String)
-        (total * 1000)
-        (total * 1000 / fromIntegral times)
-        hits
-        times
-    unless (hits == times) (ioError (userError "point lookup failed during benchmark"))
+-- | 校验命中和未命中，并用相同结果的扫描作对照
+benchLookup :: Bench -> Int -> IO ()
+benchLookup bench count = do
+    let key = max 1 (count `div` 2)
+        hit = [[A.String (T.pack ("user" ++ show key))]]
+    sample "id_hit" 100 ("id = " ++ show key) hit
+    sample "id_miss" 100 "id = 0" []
+    sample "id_scan" 7 ("id + 0 = " ++ show key) hit
+  where
+    -- | 每次核对返回值，避免把错误计作未命中
+    sample label repetitions predicate expected = do
+        let sql = "SELECT name FROM users WHERE " ++ predicate
+            -- | 校验单次查询的结果
+            check = do
+                result <- runSql bench sql
+                unless (fmap qrRows result == Right expected) (ioError (userError (label ++ " result mismatch")))
+        check
+        times <- replicateM repetitions (fst <$> measure check)
+        latencies label (length expected) times
 
 -- | 量 list_catalog（只取结构，不取行）
 benchCatalog :: Bench -> Int -> IO ()
@@ -248,7 +249,7 @@ runScenarios bench u o = do
             "SELECT u.name FROM users u JOIN orders o ON u.id = o.user_id WHERE u.age > 90"
 
     putStrLn "\n[point lookup]"
-    benchLookup bench (u `div` 2) 100
+    benchLookup bench u
     pressureScenarios bench u o
 
     putStrLn "\n[batch insert: one statement with N rows, one durable commit]"

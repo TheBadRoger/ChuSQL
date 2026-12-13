@@ -109,7 +109,7 @@ data Request
     | ReqDatabaseSnapshot (Maybe String)
     | ReqMvccBegin Bool
     | ReqMvccBeginLazy Bool
-    | ReqMvccRead String [(String, Maybe [String])]
+    | ReqMvccRead String [(String, Maybe [String])] (Maybe Int)
     | ReqMvccLock String [TxnOp] [String]
     | ReqMvccPreview String [String]
     | ReqMvccCommit String String
@@ -264,7 +264,13 @@ instance ToJSON Request where
             ]
     toJSON (ReqMvccBegin serializable) = object ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable]
     toJSON (ReqMvccBeginLazy serializable) = object ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable, "tables" .= ([] :: [String])]
-    toJSON (ReqMvccRead token tables) = object ["method" .= ("mvcc_read" :: T.Text), "transaction" .= token, "tables" .= map fst tables, "columns" .= object [K.fromText (T.pack name) .= columns | (name, Just columns) <- tables]]
+    toJSON (ReqMvccRead token tables pointId) = object $
+        [ "method" .= ("mvcc_read" :: T.Text)
+        , "transaction" .= token
+        , "tables" .= map fst tables
+        , "columns" .= object [K.fromText (T.pack name) .= columns | (name, Just columns) <- tables]
+        ]
+            ++ ["point_id" .= key | Just key <- [pointId]]
     toJSON (ReqMvccLock token ops dependencies) = object ["method" .= ("mvcc_lock" :: T.Text), "transaction" .= token, "ops" .= ops, "reads" .= dependencies]
     toJSON (ReqMvccPreview token tables) = object ["method" .= ("mvcc_preview" :: T.Text), "transaction" .= token, "tables" .= tables]
     toJSON (ReqMvccCommit token checkpoint) = object ["method" .= ("mvcc_commit" :: T.Text), "transaction" .= token, "checkpoint" .= checkpoint, "ops" .= ([] :: [TxnOp])]

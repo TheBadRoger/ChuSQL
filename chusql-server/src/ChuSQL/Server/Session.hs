@@ -52,20 +52,19 @@ import ChuSQL.Server.Auth (defaultSessionPolicy, newSessionStore)
 import ChuSQL.Server.Accounts
 import ChuSQL.Server.Backend (Backend (..), StatementResult (..), applyTransactionMemory, columnsFromStatement, scopeDdl)
 import ChuSQL.Server.Policy (configurePasswordPolicy)
-import ChuSQL.Server.Privileges (Grant (..), PrivilegeCommand (..), PrivilegeError (..), Privileges, RoleView, affectedAccounts, affectedObject, authorize, authorizeConnect, authorizeTables, claimObject, filterTables, listRoleViews, listSelfGrants, newPrivileges, prepareObject, privilegeCommand, reconcileObjects, runPrivilegeCommand)
+import ChuSQL.Server.Privileges (Grant (..), PrivilegeCommand (..), PrivilegeError (..), Privileges, RoleView, affectedAccounts, affectedObject, authorize, authorizeConnect, claimObject, filterTables, listRoleViews, listSelfGrants, newPrivileges, prepareObject, privilegeCommand, reconcileObjects, runPrivilegeCommand)
 import ChuSQL.Server.Security (commitSecurity, databaseSecurity, readSecurity, writeSecurity)
 import Control.Exception (IOException, try)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bifunctor (first)
-import qualified Data.ByteString.Lazy as BL
 import Data.Char (isAlpha, isAlphaNum)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust, mapMaybe)
+import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Time.Clock (getCurrentTime)
@@ -670,12 +669,13 @@ runInTransaction session statement = do
             loaded <- loadTransaction session statement transaction
             case loaded of
                 Left err -> pure (Left err)
-                Right ready -> do
-                    executed <- runStaged session (T.unpack current) (txStaged ready) statement
+                Right (ready, view) -> do
+                    executed <- runStaged session (T.unpack current) view statement
                     case executed of
                         Left err -> pure (Left (engineErrorCode err))
                         Right (staged, result) -> do
-                            let next = ready{txStaged = staged, txStatements = statement : txStatements ready}
+                            let retained = if queryStatement statement then txStaged ready else staged
+                                next = ready{txStaged = retained, txStatements = statement : txStatements ready}
                             locked <- stageMvcc session next
                             case locked of
                                 Left err -> pure (Left err)
@@ -713,28 +713,32 @@ cachedQuery session db statement = do
     let signature = [(name, tableIdentity table, tableSchemaVersion table, tableCols table) | (name, table) <- db]
     case previous of
         Just (saved, schemaOnly, plan) | saved == statement && schemaOnly == signature -> pure (Right plan)
-        _ -> case Bound.bindQuery db statement of
+        _ -> case Bound.bindSnapshotQuery db statement of
             Left err -> pure (Left err)
             Right plan -> do
                 writeIORef (ssQueryPlan session) (Just (statement, signature, plan))
                 pure (Right plan)
 
 -- 按来源加载原始快照，并补齐保存点中的未加载表。
-loadTransaction :: Session -> Statement -> Transaction -> IO (Either SessionError Transaction)
+loadTransaction :: Session -> Statement -> Transaction -> IO (Either SessionError (Transaction, Database))
 loadTransaction session statement transaction = case txToken transaction of
-    Nothing -> pure (Right transaction)
+    Nothing -> pure (Right (transaction, txStaged transaction))
     Just token -> do
         current <- readIORef (ssCurrent session)
         let base = txBase transaction
             sources = map lastTablePart (queryTables statement)
             wanted = sources ++ domainDependencies base sources
         requirements <- case scopeDdl (T.unpack current) statement of
-            Right scoped | queryStatement scoped -> fmap Bound.queryReads <$> cachedQuery session base scoped
+            Right scoped | queryStatement scoped -> do
+                plan <- cachedQuery session base scoped
+                pure $ do
+                    bound <- plan
+                    Right (Bound.queryReads bound, Bound.queryPoint bound)
             Left err -> pure (Left err)
-            _ -> pure (Right [(name, Nothing) | name <- wanted])
+            _ -> pure (Right ([(name, Nothing) | name <- wanted], Nothing))
         case requirements of
             Left err -> pure (Left (engineErrorCode err))
-            Right requirementsByTable -> do
+            Right (requirementsByTable, point) -> do
                 let selected = [(name, fromMaybe Nothing (lookup name requirementsByTable)) | (name, _) <- base, name `elem` wanted]
                     -- \| 列不足时升级为完整原始行，写入总是要求完整行
                     needed (name, columns) = case lookup name (txLoaded transaction) of
@@ -743,24 +747,29 @@ loadTransaction session statement transaction = case txToken transaction of
                         Just (Just loaded) | maybe False (all (`elem` loaded)) columns -> Nothing
                         _ -> Just (name, Nothing)
                     names = mapMaybe needed selected
+                    pointId = case (point, selected) of
+                        (Just (table, key), [(name, _)]) | name == table, isNothing (lookup name (txLoaded transaction)) -> Just key
+                        _ -> Nothing
                 if null names
-                    then pure (Right transaction)
+                    then pure (Right (transaction, txStaged transaction))
                     else do
                         backend <- currentBackend session
-                        result <- beReadTransaction backend token names
+                        result <- beReadTransaction backend token names pointId
                         pure $ case result of
                             Left err -> Left (engineErrorCode err)
                             Right tables -> do
                                 first engineErrorCode (validateDependencies [(name, table) | (name, table) <- base, name `elem` map fst names] tables)
                                 -- \| 将原始行补入未加载或只加载部分列的位置
                                 let merge db = [(name, fromMaybe table (lookup name tables)) | (name, table) <- db]
-                                Right
-                                    transaction
+                                    view = merge (txStaged transaction)
+                                    loaded = transaction
                                         { txBase = merge base
-                                        , txStaged = merge (txStaged transaction)
+                                        , txStaged = view
                                         , txSavepoints = [(name, merge saved, statements) | (name, saved, statements) <- txSavepoints transaction]
                                         , txLoaded = names ++ filter ((`notElem` map fst names) . fst) (txLoaded transaction)
                                         }
+                                -- 点查结果只供本语句使用，不补入事务和保存点。
+                                Right (if isJust pointId then transaction else loaded, view)
 
 -- 自动提交语句同样拥有快照和原子提交边界。
 runAutocommit :: Session -> Statement -> IO (Either SessionError QueryResult)
