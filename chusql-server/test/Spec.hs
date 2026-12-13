@@ -15,7 +15,7 @@ import ChuSQL.Core.Engine.Storage.IPC (
 import ChuSQL.Core.Engine.Syntax.AST (Statement)
 import ChuSQL.Core.Engine.Syntax.Parser (parseStatement)
 import ChuSQL.Core.Model (Database, Histogram (..), Row, Table (..), TableIdentity (..), Value (..), pattern TInt, pattern TStr)
-import ChuSQL.Core.Protocol (SchemaColumn (..), TxnOp (..))
+import ChuSQL.Core.Protocol (SchemaColumn (..), SnapshotRange (..), SnapshotSlice (..), TxnOp (..))
 import qualified ChuSQL.Driver.Protocol as Driver
 import qualified ChuSQL.Driver.Result as DriverResult
 import ChuSQL.Server.Accounts (Principal (..), ensureRootAccount)
@@ -2498,10 +2498,10 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         -- | 在存储返回后核对实际行数和列名
         let tracked backend =
                 backend
-                    { beReadTransaction = \token names pointId -> do
-                        result <- beReadTransaction backend token names pointId
+                    { beReadTransaction = \token names slice -> do
+                        result <- beReadTransaction backend token names slice
                         let columns = [sort (map fst row) | Right tables <- [result], (_, table) <- tables, row <- tableRows table]
-                        modifyIORef' readsSeen (++ [(pointId, columns)])
+                        modifyIORef' readsSeen (++ [(slice, columns)])
                         pure result
                     , beWithDatabase = tracked . beWithDatabase backend
                     }
@@ -2513,7 +2513,9 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         _ <- mustSql session "USE alpha"
         check "SELECT i.name FROM items i WHERE i.id = 1" [[VStr "one"]]
         check "SELECT name FROM items WHERE id = 3" []
-        readIORef readsSeen `shouldReturn` [(Just 1, [["id", "name"]]), (Just 3, [])]
+        -- | 整数点查对应双闭的单键区间
+        let point n = Just (SnapshotSlice (Just (SnapshotRange "id" (Just (VInt n, True)) (Just (VInt n, True)))) Nothing)
+        readIORef readsSeen `shouldReturn` [(point 1, [["id", "name"]]), (point 3, [])]
         _ <- mustSql session "BEGIN"
         _ <- mustSql session "SAVEPOINT before_point"
         check "SELECT name FROM items WHERE id = 1" [[VStr "one"]]
@@ -2524,8 +2526,56 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         check "SELECT name FROM items WHERE id = 2" [[VStr "two"]]
         check "SELECT name FROM items ORDER BY id" [[VStr "one"], [VStr "two"]]
         _ <- mustSql session "COMMIT"
-        (map fst <$> readIORef readsSeen) `shouldReturn` [Just 1, Just 3, Just 1, Just 2, Nothing]
+        (map fst <$> readIORef readsSeen) `shouldReturn` [point 1, point 3, point 1, point 2, Nothing]
         check "SELECT (SELECT COUNT(*) FROM items) AS n FROM items WHERE id = 1" [[VInt 2]]
+
+    it "keeps snapshot ranges in heap order with and without secondary indexes" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT, name TEXT, age INT)")
+        mustRun (beStatement alpha "INSERT INTO items (id, name, age) VALUES (5, '丙', 3), (1, '乙', 2), (4, '甲', NULL), (2, '乙', 2), (3, NULL, 1)")
+        readsSeen <- newIORef []
+        -- | 只记录实际跨边界传回的列
+        let tracked backend =
+                backend
+                    { beReadTransaction = \token names slice -> do
+                        result <- beReadTransaction backend token names slice
+                        writeIORef readsSeen [sort (map fst row) | Right tables <- [result], (_, table) <- tables, row <- tableRows table]
+                        pure result
+                    , beWithDatabase = tracked . beWithDatabase backend
+                    }
+        settings <- tempSettingsPath "snapshot-range"
+        removeIfExists settings
+        session <- newSession (tracked alpha) (T.pack testDatabaseName) settings
+        _ <- mustSql session "USE alpha"
+        -- | 核对行序以及过滤和投影后的传输量
+        let check suffix ids columns = do
+                (qrRows <$> mustSql session ("SELECT id FROM items " <> suffix)) `shouldReturn` [[VInt i] | i <- ids]
+                readIORef readsSeen `shouldReturn` replicate (length ids) columns
+            compareRanges = do
+                check "WHERE age >= 2 AND age < 4 LIMIT 2" [5, 1] ["age", "id"]
+                check "WHERE age > 1 AND age <= 2" [1, 2] ["age", "id"]
+                check "WHERE age > 2 AND age < 2" [] []
+                check "WHERE name = '乙'" [1, 2] ["id", "name"]
+                check "WHERE name > '丙' AND name <= '乙'" [1, 2] ["id", "name"]
+                check "WHERE id > 1 AND id <= 4" [4, 2, 3] ["id"]
+        (qrRows <$> mustSql session "SELECT id FROM items WHERE age + 0 >= 2 AND age + 0 < 4 LIMIT 2")
+            `shouldReturn` [[VInt 5], [VInt 1]]
+        check "LIMIT 2" [5, 1] ["id"]
+        check "LIMIT 0" [] []
+        compareRanges
+        mustRun (beStatement alpha "CREATE INDEX ON items (age)")
+        mustRun (beStatement alpha "CREATE INDEX ON items (name)")
+        compareRanges
+        (qrRows <$> mustSql session "SELECT id FROM items WHERE age >= 1 ORDER BY age LIMIT 2") `shouldReturn` [[VInt 3], [VInt 1]]
+        readIORef readsSeen `shouldReturn` replicate 4 ["age", "id"]
+        runStatementCoded session "SELECT id FROM items WHERE 1 / (age - 2) > 0 LIMIT 1" >>= (`shouldSatisfy` isLeftResult)
+        _ <- mustSql session "BEGIN"
+        mustRun (beStatement alpha "UPDATE items SET age = 0 WHERE age = 2")
+        compareRanges
+        _ <- mustSql session "COMMIT"
+        check "WHERE age = 2" [] []
 
     it "keeps old point reads across updates, rekeys and delete/reinsert" $ withIpcStorage $ do
         base <- ipcBackend
@@ -2565,9 +2615,9 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         -- \| 切库后继续记录事务实际读取列
         let tracked backend =
                 backend
-                    { beReadTransaction = \token names pointId -> do
+                    { beReadTransaction = \token names slice -> do
                         modifyIORef' readRequests (++ [names])
-                        beReadTransaction backend token names pointId
+                        beReadTransaction backend token names slice
                     , beWithDatabase = tracked . beWithDatabase backend
                     }
         settings <- tempSettingsPath "lazy-snapshot-columns"

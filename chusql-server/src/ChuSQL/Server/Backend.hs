@@ -43,7 +43,7 @@ import ChuSQL.Core.Engine.Storage.IPC (
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Engine.Syntax.Parser (parseStatement)
 import ChuSQL.Core.Model
-import ChuSQL.Core.Protocol (TxnOp (..))
+import ChuSQL.Core.Protocol (SnapshotSlice, TxnOp (..))
 import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
@@ -66,7 +66,7 @@ data StatementResult = StatementResult
 data Backend = Backend
     { beConcurrentTransactions :: Bool
     , beBeginTransaction :: Bool -> Maybe [String] -> IO (Either String (Maybe String, Database))
-    , beReadTransaction :: String -> [(String, Maybe [String])] -> Maybe Int -> IO (Either String Database)
+    , beReadTransaction :: String -> [(String, Maybe [String])] -> Maybe SnapshotSlice -> IO (Either String Database)
     , beStageTransaction :: String -> [TxnOp] -> [String] -> IO (Either String ())
     , bePreviewTransaction :: String -> [String] -> IO (Either String (String, Database))
     , beCommitTransaction :: String -> String -> IO (Either String ())
@@ -115,8 +115,8 @@ ipcBackend = do
                                 pure (released >> Left err)
                         RespError err -> pure (Left err)
                         _ -> pure (Left "unexpected MVCC begin response")
-                , beReadTransaction = \token names pointId -> do
-                    response <- sendRequest (ReqInDatabase current (ReqMvccRead token names pointId))
+                , beReadTransaction = \token names slice -> do
+                    response <- sendRequest (ReqInDatabase current (ReqMvccRead token names slice))
                     pure $ case response of
                         RespDomainSnapshot infos rows _ -> snapshotDatabase infos rows
                         RespError err -> Left err

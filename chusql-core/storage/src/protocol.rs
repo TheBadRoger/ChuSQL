@@ -5,6 +5,19 @@ use std::collections::HashMap;
 
 pub type Row = HashMap<String, serde_json::Value>;
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SnapshotSlice {
+    pub range: Option<SnapshotRange>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SnapshotRange {
+    pub column: String,
+    pub lo: Option<(serde_json::Value, bool)>,
+    pub hi: Option<(serde_json::Value, bool)>,
+}
+
 pub const USERS_TABLE: &str = "__system_users";
 pub const IDENTITIES_TABLE: &str = "__system_identities";
 pub const TYPES_TABLE: &str = "__system_types";
@@ -217,7 +230,7 @@ pub enum Request {
         #[serde(default)]
         columns: HashMap<String, Vec<String>>,
         #[serde(default)]
-        point_id: Option<i64>,
+        slice: Option<SnapshotSlice>,
     },
     MvccLock {
         transaction: String,

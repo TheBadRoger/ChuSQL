@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::Catalog;
-use crate::heap::{row_key, scalar_int};
-use crate::protocol::{Row, StorageOp, TableSchemaWire};
+use crate::heap::{KeyRange, row_key, scalar_int};
+use crate::protocol::{Row, SnapshotRange, SnapshotSlice, StorageOp, TableSchemaWire};
 
 // 持久化行版本、快照引用与事务行锁；等待锁时释放状态互斥量。
 
@@ -534,6 +534,32 @@ fn project(row: &Row, columns: Option<&[String]>) -> Row {
     }
 }
 
+/// 在事务结构上检查边界类型，拒绝无法编码的比较
+fn snapshot_range<'a>(
+    schema: &TableSchemaWire,
+    range: &'a SnapshotRange,
+) -> io::Result<KeyRange<'a>> {
+    let column = schema
+        .columns
+        .iter()
+        .find(|c| c.name == range.column)
+        .ok_or_else(|| io::Error::other("unknown snapshot range column"))?;
+    let ty = column.ty.trim().to_ascii_lowercase();
+    let valid = |(value, _): &(serde_json::Value, bool)| match ty.as_str() {
+        "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8" => value.is_i64(),
+        "str" | "text" | "string" | "varchar" => value.is_string(),
+        _ => ty.starts_with("varchar(") && value.is_string(),
+    };
+    if (range.lo.is_none() && range.hi.is_none()) || !range.lo.iter().chain(&range.hi).all(valid) {
+        return Err(io::Error::other("invalid snapshot range bounds"));
+    }
+    Ok(KeyRange::new(
+        &range.column,
+        range.lo.as_ref().map(|(v, closed)| (v, *closed)),
+        range.hi.as_ref().map(|(v, closed)| (v, *closed)),
+    ))
+}
+
 impl Mvcc {
     /// 打开版本目录，未提交事务不会跨进程存活
     pub(crate) fn open(directory: &Path) -> io::Result<Self> {
@@ -921,11 +947,16 @@ impl Mvcc {
         token: &str,
         names: &[String],
         columns: &HashMap<String, Vec<String>>,
-        point_id: Option<i64>,
-        lookup: impl FnOnce(&str, i64) -> io::Result<Vec<Row>>,
+        slice: Option<&SnapshotSlice>,
+        lookup: impl FnOnce(
+            &str,
+            Option<&KeyRange<'_>>,
+            usize,
+            Option<&[String]>,
+        ) -> io::Result<Option<Vec<Row>>>,
     ) -> io::Result<(Vec<TableSchemaWire>, TableRows)> {
-        if point_id.is_some() && names.len() != 1 {
-            return Err(io::Error::other("point read requires one table"));
+        if slice.is_some() && names.len() != 1 {
+            return Err(io::Error::other("snapshot slice requires one table"));
         }
         let state = self
             .state
@@ -947,30 +978,36 @@ impl Mvcc {
                 .get(&schema.object_id)
                 .ok_or_else(|| io::Error::other("transaction history missing"))?;
             let selected = columns.get(name).map(Vec::as_slice);
-            if let Some(id) = point_id {
-                if !schema.columns.iter().any(|column| {
-                    column.name == "id"
-                        && matches!(
-                            column.ty.trim().to_ascii_lowercase().as_str(),
-                            "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8"
-                        )
-                }) {
-                    return Err(io::Error::other("point read requires integer id"));
-                }
-                // 库读门保证发布与堆同步。旧快照不能用当前索引排除历史键。
-                if tx.snapshot == state.durable.csn && history.live {
-                    let schema = schema.clone();
-                    drop(state);
-                    let rows = lookup(name, id)?;
-                    let projected = rows.iter().map(|row| project(row, selected)).collect();
-                    return Ok((vec![schema], vec![(name.clone(), projected)]));
-                }
+            if let Some(slice) = slice {
+                let range = slice
+                    .range
+                    .as_ref()
+                    .map(|r| snapshot_range(schema, r))
+                    .transpose()?;
+                let limit = slice.limit.unwrap_or(usize::MAX);
+                // 库读门保证当前堆与发布行序一致。旧快照只读版本链。
+                let snapshot = tx.snapshot;
+                let current = snapshot == state.durable.csn && history.live;
+                let history = Arc::clone(history);
+                let schema = schema.clone();
+                drop(state);
+                let rows =
+                    if current && let Some(rows) = lookup(name, range.as_ref(), limit, selected)? {
+                        rows
+                    } else {
+                        visible(&history, snapshot)
+                            .into_iter()
+                            .filter(|(_, version)| {
+                                range.as_ref().is_none_or(|r| r.matches(&version.row))
+                            })
+                            .take(limit)
+                            .map(|(_, version)| project(&version.row, selected))
+                            .collect()
+                    };
+                return Ok((vec![schema], vec![(name.clone(), rows)]));
             }
             let rows = visible(history, tx.snapshot)
                 .into_iter()
-                .filter(|(_, version)| {
-                    point_id.is_none_or(|id| version.row.get("id").and_then(scalar_int) == Some(id))
-                })
                 .map(|(_, version)| project(&version.row, selected))
                 .collect();
             tables.push((name.clone(), rows));
@@ -1332,7 +1369,12 @@ mod tests {
     }
 
     /// 拒绝扫描与历史快照访问当前索引
-    fn no_lookup(_: &str, _: i64) -> io::Result<Vec<Row>> {
+    fn no_lookup(
+        _: &str,
+        _: Option<&KeyRange<'_>>,
+        _: usize,
+        _: Option<&[String]>,
+    ) -> io::Result<Option<Vec<Row>>> {
         panic!("unexpected current index lookup")
     }
 
@@ -1345,30 +1387,112 @@ mod tests {
         let (token, _, _) = mvcc.begin_selected(vec![schema()], false, Some(&[]))?;
         let names = ["items".into()];
         let columns = HashMap::from([("items".into(), vec!["name".into()])]);
-        let (_, hit) = mvcc.read(&token, &names, &columns, Some(1), |name, id| {
-            assert_eq!((name, id), ("items", 1));
-            Ok(vec![rows("a", "b").remove(0)])
-        })?;
+        let point = |id| SnapshotSlice {
+            range: Some(SnapshotRange {
+                column: "id".into(),
+                lo: Some((json!(id), true)),
+                hi: Some((json!(id), true)),
+            }),
+            limit: None,
+        };
+        let (_, hit) = mvcc.read(
+            &token,
+            &names,
+            &columns,
+            Some(&point(1)),
+            |name, range, _, selected| {
+                assert_eq!(name, "items");
+                assert!(range.unwrap().matches(&rows("a", "b")[0]));
+                Ok(Some(vec![project(&rows("a", "b")[0], selected)]))
+            },
+        )?;
         assert_eq!(hit[0].1, [HashMap::from([("name".into(), json!("a"))])]);
-        let (_, miss) = mvcc.read(&token, &names, &columns, Some(3), |_, _| Ok(vec![]))?;
+        let (_, miss) = mvcc.read(&token, &names, &columns, Some(&point(3)), |_, _, _, _| {
+            Ok(Some(vec![]))
+        })?;
         assert!(miss[0].1.is_empty());
         let mut next = rows("new", "b");
         next[0].insert("id".into(), json!(3));
         mvcc.publish(2, vec![(schema(), next)])?;
         assert_eq!(
-            mvcc.read(&token, &names, &columns, Some(1), no_lookup)?.1,
+            mvcc.read(&token, &names, &columns, Some(&point(1)), no_lookup)?
+                .1,
             hit
         );
         assert_eq!(
-            mvcc.read(&token, &names, &columns, Some(3), no_lookup)?.1,
+            mvcc.read(&token, &names, &columns, Some(&point(3)), no_lookup)?
+                .1,
             miss
         );
         mvcc.finish(&token)?;
         assert!(
-            mvcc.read(&token, &names, &columns, Some(1), no_lookup)
+            mvcc.read(&token, &names, &columns, Some(&point(1)), no_lookup)
                 .is_err()
         );
         Ok(())
+    }
+
+    /// 宽范围退回完整版本集，先筛选再投影和截断
+    #[test]
+    fn wide_slice_keeps_heap_order_and_validates_bounds() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let dir = directory.path();
+        let mvcc = Mvcc::open(dir)?;
+        let mut heap = crate::heap::HeapTable::open_indexed(
+            dir.join("items.db"),
+            dir.join("items.idx"),
+            4096,
+            16,
+            4,
+        )?;
+        let data: Vec<Row> = (1..=600)
+            .rev()
+            .map(|id| {
+                HashMap::from([
+                    ("id".into(), json!(id)),
+                    ("name".into(), json!(id.to_string())),
+                ])
+            })
+            .collect();
+        heap.replace_all(&data)?;
+        mvcc.publish(1, vec![(schema(), data)])?;
+        let (token, _, _) = mvcc.begin_selected(vec![schema()], false, Some(&[]))?;
+        let names = ["items".into()];
+        let columns = HashMap::from([("items".into(), vec!["name".into()])]);
+        let slice = |upper| SnapshotSlice {
+            range: Some(SnapshotRange {
+                column: "id".into(),
+                lo: None,
+                hi: Some((upper, false)),
+            }),
+            limit: Some(2),
+        };
+        let (_, result) = mvcc.read(
+            &token,
+            &names,
+            &columns,
+            Some(&slice(json!(599))),
+            |_, range, limit, selected| {
+                let found = heap.snapshot_rows(range, limit, selected)?;
+                assert!(found.is_none());
+                Ok(found)
+            },
+        )?;
+        assert_eq!(
+            result[0].1,
+            ["598", "597"].map(|name| HashMap::from([("name".into(), json!(name))]))
+        );
+        assert!(
+            mvcc.read(
+                &token,
+                &names,
+                &columns,
+                Some(&slice(json!("599"))),
+                no_lookup
+            )
+            .is_err()
+        );
+        mvcc.finish(&token)
     }
 
     /// 延迟加载仍读取原始快照且投影不改变行数

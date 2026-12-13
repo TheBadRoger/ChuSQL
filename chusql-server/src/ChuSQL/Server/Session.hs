@@ -756,12 +756,12 @@ loadTransaction session statement transaction = case txToken transaction of
                 plan <- cachedQuery session base scoped
                 pure $ do
                     bound <- plan
-                    Right (Bound.queryReads bound, Bound.queryPoint bound)
+                    Right (Bound.queryReads bound, Bound.querySlice bound)
             Left err -> pure (Left err)
             _ -> pure (Right ([(name, Nothing) | name <- wanted], Nothing))
         case requirements of
             Left err -> pure (Left (engineErrorCode err))
-            Right (requirementsByTable, point) -> do
+            Right (requirementsByTable, slice) -> do
                 let selected = [(name, fromMaybe Nothing (lookup name requirementsByTable)) | (name, _) <- base, name `elem` wanted]
                     -- \| 列不足时升级为完整原始行，写入总是要求完整行
                     needed (name, columns) = case lookup name (txLoaded transaction) of
@@ -770,14 +770,14 @@ loadTransaction session statement transaction = case txToken transaction of
                         Just (Just loaded) | maybe False (all (`elem` loaded)) columns -> Nothing
                         _ -> Just (name, Nothing)
                     names = mapMaybe needed selected
-                    pointId = case (point, selected) of
+                    readSlice = case (slice, selected) of
                         (Just (table, key), [(name, _)]) | name == table, isNothing (lookup name (txLoaded transaction)) -> Just key
                         _ -> Nothing
                 if null names
                     then pure (Right (transaction, txStaged transaction))
                     else do
                         backend <- currentBackend session
-                        result <- beReadTransaction backend token names pointId
+                        result <- beReadTransaction backend token names readSlice
                         pure $ case result of
                             Left err -> Left (engineErrorCode err)
                             Right tables -> do
@@ -791,8 +791,8 @@ loadTransaction session statement transaction = case txToken transaction of
                                         , txSavepoints = [(name, merge saved, statements) | (name, saved, statements) <- txSavepoints transaction]
                                         , txLoaded = names ++ filter ((`notElem` map fst names) . fst) (txLoaded transaction)
                                         }
-                                -- 点查结果只供本语句使用，不补入事务和保存点。
-                                Right (if isJust pointId then transaction else loaded, view)
+                                -- 局部结果只供本语句使用，不补入事务和保存点。
+                                Right (if isJust readSlice then transaction else loaded, view)
 
 -- 自动提交语句同样拥有快照和原子提交边界。
 runAutocommit :: Session -> Statement -> IO (Either SessionError QueryResult)

@@ -3,6 +3,8 @@
 module ChuSQL.Core.Protocol (
     SchemaColumn (..),
     Request (..),
+    SnapshotSlice (..),
+    SnapshotRange (..),
     TxnOp (..),
     Response (..),
     TableInfo (..),
@@ -22,6 +24,7 @@ import qualified Data.Aeson as A
 import qualified Data.Aeson.Key as K
 import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser)
+import Data.Bifunctor (first)
 import Data.Char (isDigit)
 import Data.Scientific (base10Exponent, coefficient, floatingOrInteger, fromFloatDigits)
 import Data.Text (Text)
@@ -72,6 +75,20 @@ instance FromJSON SchemaColumn where
         chk <- o .:? "check"
         pure (SchemaColumn n t nullable def auto pk uniq chk)
 
+-- | 单表快照先按区间筛选，再按原始行序截断
+data SnapshotSlice = SnapshotSlice (Maybe SnapshotRange) (Maybe Int) deriving (Show, Eq)
+
+data SnapshotRange = SnapshotRange String (Maybe (Value, Bool)) (Maybe (Value, Bool)) deriving (Show, Eq)
+
+instance ToJSON SnapshotRange where
+    -- | 边界同时携带常量与是否包含端点
+    toJSON (SnapshotRange column lo hi) =
+        object ["column" .= column, "lo" .= fmap (first valueToJSON) lo, "hi" .= fmap (first valueToJSON) hi]
+
+instance ToJSON SnapshotSlice where
+    -- | 省略的范围或行数表示无限制
+    toJSON (SnapshotSlice range limit) = object ["range" .= range, "limit" .= limit]
+
 -- | 存储层请求
 data Request
     = ReqPing
@@ -110,7 +127,7 @@ data Request
     | ReqMvccBegin Bool
     | ReqMvccBeginLazy Bool (Maybe [String])
     | ReqMvccFinishRead String
-    | ReqMvccRead String [(String, Maybe [String])] (Maybe Int)
+    | ReqMvccRead String [(String, Maybe [String])] (Maybe SnapshotSlice)
     | ReqMvccLock String [TxnOp] [String]
     | ReqMvccPreview String [String]
     | ReqMvccCommit String String
@@ -268,13 +285,13 @@ instance ToJSON Request where
         ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable, "tables" .= ([] :: [String])]
             ++ ["sources" .= names | Just names <- [sources]]
     toJSON (ReqMvccFinishRead token) = object ["method" .= ("mvcc_finish_read" :: T.Text), "transaction" .= token]
-    toJSON (ReqMvccRead token tables pointId) = object $
+    toJSON (ReqMvccRead token tables slice) = object $
         [ "method" .= ("mvcc_read" :: T.Text)
         , "transaction" .= token
         , "tables" .= map fst tables
         , "columns" .= object [K.fromText (T.pack name) .= columns | (name, Just columns) <- tables]
         ]
-            ++ ["point_id" .= key | Just key <- [pointId]]
+            ++ ["slice" .= spec | Just spec <- [slice]]
     toJSON (ReqMvccLock token ops dependencies) = object ["method" .= ("mvcc_lock" :: T.Text), "transaction" .= token, "ops" .= ops, "reads" .= dependencies]
     toJSON (ReqMvccPreview token tables) = object ["method" .= ("mvcc_preview" :: T.Text), "transaction" .= token, "tables" .= tables]
     toJSON (ReqMvccCommit token checkpoint) = object ["method" .= ("mvcc_commit" :: T.Text), "transaction" .= token, "checkpoint" .= checkpoint, "ops" .= ([] :: [TxnOp])]

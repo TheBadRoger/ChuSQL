@@ -1,4 +1,4 @@
-module ChuSQL.Core.Engine.Algebra.Optimize (optimize, pushProject) where
+module ChuSQL.Core.Engine.Algebra.Optimize (optimize, pushProject, scanBounds) where
 
 import ChuSQL.Core.Engine.Algebra.Columns (columnLayout, columnsWithin, requiredColumns, resolveColumnIdentity)
 import ChuSQL.Core.Engine.Algebra.Cost (indexCheaper, pointRows, rangeRows, tableMetaOf)
@@ -260,50 +260,60 @@ localKey columns reference a b
 
 -- | 解析扫描列身份后选择点查或范围扫描
 scanAccess :: Database -> Maybe String -> String -> Expr -> Maybe RelOp
-scanAccess db alias table predicate = case predicate of
-    Eq (Col name) literal -> do
-        (_, column) <- scanColumn name
-        value <- pointValue literal
-        guard (worthLookup db table column)
-        Just (Lookup alias table column value)
-    _ -> do
-        (_, column, lower, upper) <- bounds predicate
-        guard (worthRange db table column lower upper)
-        Just (Range alias table column lower upper)
+scanAccess db alias table predicate = do
+    (column, lower, upper) <- scanBounds db alias table predicate
+    case (predicate, lower) of
+        (Eq{}, Just (value, _)) -> do
+            guard (worthLookup db table column)
+            Just (Lookup alias table column value)
+        _ -> do
+            guard (worthRange db table column lower upper)
+            Just (Range alias table column lower upper)
+
+-- | 按列身份提取单列等值或开闭区间
+scanBounds :: Database -> Maybe String -> String -> Expr -> Maybe (String, Maybe (Value, Bool), Maybe (Value, Bool))
+scanBounds db alias table predicate = case predicate of
+    Eq ref literal -> do
+        column <- scanColumn ref
+        value <- case literal of
+            EnumLiteral{} -> either (const Nothing) Just (evalExpr literal [])
+            _ -> constant literal
+        let edge = Just (value, True)
+        Just (column, edge, edge)
+    And left right -> do
+        (column, Just lower, Nothing) <- rangeAtom left
+        (other, Nothing, Just upper) <- rangeAtom right
+        guard (column == other && sameKind (fst lower) (fst upper))
+        Just (column, Just lower, Just upper)
+    _ -> rangeAtom predicate
   where
     layout = relOpLayout db [] (Scan alias table Nothing)
-    -- \| 名称先唯一解析，再取得物理列名
-    scanColumn name = case resolveColumnIdentity layout name of
-        Right (cid, key) -> Just (cid, unqualify alias key)
-        Left _ -> Nothing
-    -- \| 保留现有点查支持的常量类别
-    pointValue (LitInt value) = Just (VInt value)
-    pointValue (LitStr value) = Just (VStr value)
-    pointValue literal@EnumLiteral{} = either (const Nothing) Just (evalExpr literal [])
-    pointValue _ = Nothing
-    -- \| 两个边界须属于同列且使用同类值
-    bounds (And left right) = do
-        (cid, column, Just lower, Nothing) <- rangeAtom left
-        (other, _, Nothing, Just upper) <- rangeAtom right
-        guard (cid == other && sameKind (fst lower) (fst upper))
-        Just (cid, column, Just lower, Just upper)
-    bounds expression = rangeAtom expression
-    -- \| 提取单个开闭区间边界
-    rangeAtom (Gt (Col name) value) = bound name value False True
-    rangeAtom (GtE (Col name) value) = bound name value True True
-    rangeAtom (Lt (Col name) value) = bound name value False False
-    rangeAtom (LtE (Col name) value) = bound name value True False
-    rangeAtom _ = Nothing
-    -- \| 范围扫描仅接受整数或文本常量
-    bound name literal inclusive lower = do
-        (cid, column) <- scanColumn name
-        value <- case literal of
-            LitInt number -> Just (VInt number)
-            LitStr string -> Just (VStr string)
+    -- | 复核名称或槽位对应的物理列
+    scanColumn ref = do
+        name <- case ref of
+            Col key -> Just key
+            ColumnSlot _ key -> Just key
             _ -> Nothing
+        (_, key) <- either (const Nothing) Just (resolveColumnIdentity layout name)
+        Just (unqualify alias key)
+    -- | 负号沿用表达式求值规则
+    constant (LitInt number) = Just (VInt number)
+    constant (LitStr string) = Just (VStr string)
+    constant negative@(Neg LitInt{}) = either (const Nothing) Just (evalExpr negative [])
+    constant _ = Nothing
+    -- | 提取单个开闭区间边界
+    rangeAtom (Gt ref value) = bound ref value False True
+    rangeAtom (GtE ref value) = bound ref value True True
+    rangeAtom (Lt ref value) = bound ref value False False
+    rangeAtom (LtE ref value) = bound ref value True False
+    rangeAtom _ = Nothing
+    -- | 合成单侧边界
+    bound ref literal inclusive lower = do
+        column <- scanColumn ref
+        value <- constant literal
         let edge = Just (value, inclusive)
-        Just (cid, column, if lower then edge else Nothing, if lower then Nothing else edge)
-    -- \| 防止未检查的异类常量被合并
+        Just (column, if lower then edge else Nothing, if lower then Nothing else edge)
+    -- | 防止异类常量被合并
     sameKind VInt{} VInt{} = True
     sameKind VStr{} VStr{} = True
     sameKind _ _ = False

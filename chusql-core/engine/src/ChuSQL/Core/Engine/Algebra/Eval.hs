@@ -686,13 +686,16 @@ evalRelOpIn db outer (Join kind l r c) = do
                         Left e -> pure (Left e)
                         Right rs -> joinRowsIn db outer kind (relOpCols db r) c ls rs
             case (r, equiKeys (relOpCols db l) (relOpCols db r) c) of
-                (Scan mAlias t _, Just ks) -> do
-                    probed <- mapM (probeIndexJoin db outer kind mAlias t ks (relOpCols db r) c) ls
-                    case sequence probed of
-                        Left e -> pure (Left e)
-                        Right ms -> case sequence ms of
-                            Just rows -> pure (Right (concat rows))
-                            Nothing -> nested
+                (Scan mAlias t _, Just ks) ->
+                    -- | 确认无索引就让全部左行共用一次右表扫描
+                    let probe [] acc = pure (Right (concat (reverse acc)))
+                        probe (row : rest) acc = do
+                            result <- probeIndexJoin db outer kind mAlias t ks (relOpCols db r) c row
+                            case result of
+                                Left err -> pure (Left err)
+                                Right Nothing -> nested
+                                Right (Just rows) -> probe rest (rows : acc)
+                     in probe ls []
                 _ -> nested
 
 -- | 扫描后按条件过滤（点查/范围查退化成扫描时用）

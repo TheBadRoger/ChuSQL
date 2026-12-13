@@ -556,6 +556,19 @@ impl DiskBTree {
         lo: Option<&[u8]>,
         hi: Option<&[u8]>,
     ) -> io::Result<Vec<(Vec<u8>, u64)>> {
+        self.scan_up_to(lo, hi, usize::MAX)
+    }
+
+    /// 限制收集的候选数，供宽范围回退扫描
+    pub(crate) fn scan_up_to(
+        &mut self,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+    ) -> io::Result<Vec<(Vec<u8>, u64)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let Some(mut id) = self.root()? else {
             return Ok(Vec::new());
         };
@@ -587,6 +600,9 @@ impl DiskBTree {
                     return Ok(out);
                 }
                 out.push((node.keys[i].clone(), node.values[i]));
+                if out.len() == limit {
+                    return Ok(out);
+                }
             }
             id = node.next;
         }

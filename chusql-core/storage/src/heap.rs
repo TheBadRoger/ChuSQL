@@ -116,6 +116,45 @@ fn value_key(v: &serde_json::Value) -> Option<Vec<u8>> {
     }
 }
 
+/// 以索引编码统一比较当前行和历史行
+pub(crate) struct KeyRange<'a> {
+    column: &'a str,
+    lo: Option<(Vec<u8>, bool)>,
+    hi: Option<(Vec<u8>, bool)>,
+}
+
+impl<'a> KeyRange<'a> {
+    /// 将查询两端各编码一次
+    pub(crate) fn new(
+        column: &'a str,
+        lo: Option<(&serde_json::Value, bool)>,
+        hi: Option<(&serde_json::Value, bool)>,
+    ) -> Self {
+        let encode = |(v, inclusive)| value_key(v).map(|k| (k, inclusive));
+        Self {
+            column,
+            lo: lo.and_then(encode),
+            hi: hi.and_then(encode),
+        }
+    }
+
+    /// 排除开区间端点和越界键
+    fn contains(&self, key: &[u8]) -> bool {
+        self.lo
+            .as_ref()
+            .is_none_or(|(k, closed)| key > k.as_slice() || *closed && key == k)
+            && self
+                .hi
+                .as_ref()
+                .is_none_or(|(k, closed)| key < k.as_slice() || *closed && key == k)
+    }
+
+    /// 空值不匹配任何比较
+    pub(crate) fn matches(&self, row: &Row) -> bool {
+        row_key(row, self.column).is_some_and(|key| self.contains(&key))
+    }
+}
+
 /// 从有效枚举值取得声明序号
 pub(crate) fn enum_rank(value: &serde_json::Value) -> Option<i64> {
     let fields = value.as_object()?;
@@ -623,41 +662,67 @@ impl HeapTable {
         lo: Option<(&serde_json::Value, bool)>,
         hi: Option<(&serde_json::Value, bool)>,
     ) -> io::Result<Option<Vec<Row>>> {
-        let Some(i) = self.indexes.iter().position(|idx| idx.column == column) else {
+        self.index_rows(&KeyRange::new(column, lo, hi), None, None)
+    }
+
+    /// 当前快照按堆顺序取候选，宽范围交给内存版本扫描
+    pub(crate) fn snapshot_rows(
+        &mut self,
+        range: Option<&KeyRange<'_>>,
+        limit: usize,
+        columns: Option<&[String]>,
+    ) -> io::Result<Option<Vec<Row>>> {
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(range) = range {
+            return self.index_rows(range, Some(limit), columns);
+        }
+        let rows = self.scan_pages_with_positions(columns, 0, PageId::MAX, limit)?;
+        Ok(Some(rows.into_iter().map(|(_, _, row)| row).collect()))
+    }
+
+    /// 快照先恢复堆顺序再截断，普通范围接口保留键序
+    fn index_rows(
+        &mut self,
+        range: &KeyRange<'_>,
+        snapshot_limit: Option<usize>,
+        columns: Option<&[String]>,
+    ) -> io::Result<Option<Vec<Row>>> {
+        let Some(idx) = self
+            .indexes
+            .iter_mut()
+            .find(|idx| idx.column == range.column)
+        else {
             return Ok(None);
         };
-        let lo_bound = lo.and_then(|(v, inclusive)| value_key(v).map(|k| (k, inclusive)));
-        let hi_bound = hi.and_then(|(v, inclusive)| value_key(v).map(|k| (k, inclusive)));
-        // 树按闭区间取，排他端在取回来之后再筛
-        let pairs = self.indexes[i].tree.scan(
-            lo_bound.as_ref().map(|(k, _)| k.as_slice()),
-            hi_bound.as_ref().map(|(k, _)| k.as_slice()),
+        // 多取一项识别宽范围，避免逐行随机回表。
+        const MAX_CANDIDATES: usize = 512;
+        let mut pairs = idx.tree.scan_up_to(
+            range.lo.as_ref().map(|(k, _)| k.as_slice()),
+            range.hi.as_ref().map(|(k, _)| k.as_slice()),
+            if snapshot_limit.is_some() {
+                MAX_CANDIDATES + 1
+            } else {
+                usize::MAX
+            },
         )?;
+        if snapshot_limit.is_some() {
+            if pairs.len() > MAX_CANDIDATES {
+                return Ok(None);
+            }
+            pairs.sort_unstable_by_key(|(_, pos)| *pos);
+        }
         let mut rows = Vec::new();
         for (key, pos) in pairs {
-            if let Some((bound, inclusive)) = &lo_bound {
-                let outside = if *inclusive {
-                    &key < bound
-                } else {
-                    &key <= bound
-                };
-                if outside {
-                    continue;
+            if range.contains(&key) {
+                let (page_id, slot) = unpack_position(pos);
+                if let Some(row) = self.read_at_columns(page_id, slot, columns)? {
+                    rows.push(row);
+                    if Some(rows.len()) == snapshot_limit {
+                        break;
+                    }
                 }
-            }
-            if let Some((bound, inclusive)) = &hi_bound {
-                let outside = if *inclusive {
-                    &key > bound
-                } else {
-                    &key >= bound
-                };
-                if outside {
-                    continue;
-                }
-            }
-            let (page_id, slot) = unpack_position(pos);
-            if let Some(row) = self.read_at(page_id, slot)? {
-                rows.push(row);
             }
         }
         Ok(Some(rows))
@@ -665,10 +730,20 @@ impl HeapTable {
 
     /// 按位置读一行
     pub fn read_at(&mut self, page_id: PageId, slot: u16) -> io::Result<Option<Row>> {
+        self.read_at_columns(page_id, slot, None)
+    }
+
+    /// 按位置只解码请求列
+    fn read_at_columns(
+        &mut self,
+        page_id: PageId,
+        slot: u16,
+        columns: Option<&[String]>,
+    ) -> io::Result<Option<Row>> {
         let hidden = &self.hidden_columns;
         self.file.with_page(page_id, |p| {
             HeapPage::tuple_bytes(p, slot)
-                .map(|bytes| decode_row(bytes, None, hidden))
+                .map(|bytes| decode_row(bytes, columns, hidden))
                 .transpose()
         })?
     }
@@ -754,7 +829,7 @@ impl HeapTable {
         to: PageId,
     ) -> io::Result<Vec<Row>> {
         Ok(self
-            .scan_pages_with_positions(columns, from, to)?
+            .scan_pages_with_positions(columns, from, to, usize::MAX)?
             .into_iter()
             .map(|(_, _, r)| r)
             .collect())
@@ -771,7 +846,7 @@ impl HeapTable {
         columns: Option<&[String]>,
     ) -> io::Result<Vec<(PageId, u16, Row)>> {
         let n = self.file.num_pages()?;
-        self.scan_pages_with_positions(columns, 0, n)
+        self.scan_pages_with_positions(columns, 0, n, usize::MAX)
     }
 
     /// 扫描 [from, to) 页区间，带位置与列投影
@@ -780,6 +855,7 @@ impl HeapTable {
         columns: Option<&[String]>,
         from: PageId,
         to: PageId,
+        limit: usize,
     ) -> io::Result<Vec<(PageId, u16, Row)>> {
         let n = self.file.num_pages()?;
         let mut out = Vec::new();
@@ -789,10 +865,16 @@ impl HeapTable {
                 for slot in 0..HeapPage::slot_count(p) {
                     if let Some(bytes) = HeapPage::tuple_bytes(p, slot) {
                         out.push((i, slot, decode_row(bytes, columns, hidden)?));
+                        if out.len() == limit {
+                            break;
+                        }
                     }
                 }
                 Ok(())
             })??;
+            if out.len() == limit {
+                break;
+            }
         }
         Ok(out)
     }

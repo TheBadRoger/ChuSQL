@@ -16,7 +16,7 @@ import ChuSQL.Core.Engine.Storage.Memory (runMemoryStorage)
 import ChuSQL.Core.Engine.Syntax.AST (ColumnId (..), Expr (..), FromClause (..), JoinKind (..), SortDir (..), SourceId (..), Statement (..), Subquery (..))
 import ChuSQL.Core.Engine.Syntax.Parser (parseStatement)
 import qualified ChuSQL.Core.Model as SQL
-import ChuSQL.Core.Protocol (TableInfo (..), valueFromJSON, valueToJSON)
+import ChuSQL.Core.Protocol (SnapshotRange (..), SnapshotSlice (..), TableInfo (..), valueFromJSON, valueToJSON)
 import ChuSQL.Core.Scalar (ScalarType (ScalarUUID))
 import Control.Monad (foldM, when)
 import qualified Data.Aeson as A
@@ -611,20 +611,30 @@ spec = do
             )
                 `shouldBe` Left "storage unavailable"
     describe "SQL runtime functions" $ do
-        it "restricts snapshot point keys to direct integer id predicates" $ do
-            -- | 通过正式绑定入口检查快照键
-            let point query = do
+        it "pushes snapshot limits only through exact typed filters" $ do
+            -- | 通过正式绑定入口检查快照请求
+            let slice query = do
                     db <- sqlCatalog ["CREATE TABLE items (id BIGINT, value INT)", "CREATE TABLE prices (id FLOAT)"]
                     plan <- parseStatement query >>= Query.bindSnapshotQuery db
-                    Right (Query.queryPoint plan)
-            point "SELECT i.value FROM items i WHERE i.id = -7 LIMIT 1" `shouldBe` Right (Just ("items", -7))
-            point "SELECT * FROM items WHERE id = 0" `shouldBe` Right (Just ("items", 0))
+                    Right (Query.querySlice plan)
+                -- | 构造整数区间的预期请求
+                expected name lo hi limit = Right (Just ("items", SnapshotSlice (Just (SnapshotRange name lo hi)) limit))
+                -- | 构造单个端点
+                edge n = Just (SQL.VInt n, True)
+            slice "SELECT i.value FROM items i WHERE i.id = -7 LIMIT 1" `shouldBe` expected "id" (edge (-7)) (edge (-7)) (Just 1)
+            slice "SELECT * FROM items WHERE id = 0" `shouldBe` expected "id" (edge 0) (edge 0) Nothing
+            slice "SELECT id FROM items WHERE value = 1" `shouldBe` expected "value" (edge 1) (edge 1) Nothing
+            slice "SELECT id FROM items WHERE value <= 5 AND value > -2 ORDER BY id LIMIT 1"
+                `shouldBe` expected "value" (Just (SQL.VInt (-2), False)) (edge 5) Nothing
+            slice "SELECT id FROM items LIMIT 0" `shouldBe` Right (Just ("items", SnapshotSlice Nothing (Just 0)))
             mapM_
-                (\query -> point query `shouldBe` Right Nothing)
-                [ "SELECT value FROM items WHERE value = 1"
-                , "SELECT id FROM prices WHERE id = 1"
+                (\query -> slice query `shouldBe` Right Nothing)
+                [ "SELECT id FROM prices WHERE id = 1"
                 , "SELECT id FROM items WHERE id + 0 = 1"
                 , "SELECT id FROM items WHERE id = value"
+                , "SELECT id FROM items WHERE id > 0 AND value < 3 LIMIT 2"
+                , "SELECT id FROM items WHERE 1 / value > 0 LIMIT 0"
+                , "SELECT id FROM items ORDER BY value LIMIT 1"
                 , "SELECT (SELECT COUNT(*) FROM items) AS n FROM items WHERE id = 1"
                 ]
         it "validates transitive DOMAIN dependencies and ignores unrelated definitions" $ do

@@ -4124,6 +4124,17 @@ main = hspec $ do
                 Left err -> show err `shouldContain` "first bad job"
                 Right _ -> expectationFailure "poolRun returned instead of rethrowing the job failure"
 
+        it "stops probing a missing join index and scans the right side once" $ do
+            let extra = [[("id", VInt 4), ("name", VStr "Dan"), ("age", VNull)], [("id", VInt 5), ("name", VStr "Eve"), ("age", VInt 25)]]
+                table = users{tableRows = tableRows users ++ extra}
+                db = [("users", table)]
+                -- | 直接扫描与强制哈希连接应保持相同结果
+                joinPlan right = Join LeftJoin (Scan (Just "l") "users" Nothing) right (Eq (Col "l.age") (Col "r.age"))
+                expected = evalRelOp db (joinPlan (Derived (Just "r") (Scan Nothing "users" Nothing)))
+            probe <- newProbe table 1
+            runProbeStorage (evalRelOpM db (joinPlan (Scan (Just "r") "users" Nothing))) probe `shouldReturn` expected
+            recordedCalls probe `shouldReturn` ["scan:users", "lookup:users.age", "scan:users"]
+
         it "scans a small table in one sequential request" $ do
             probe <- newProbe users 4
             let op = Scan Nothing "users" Nothing
@@ -4375,6 +4386,11 @@ instance MonadStorage ProbeStorage where
     scanColumns table columns = ProbeStorage $ \probe -> do
         recordCall probe ("scan_columns:" ++ table)
         pure (Right (projectColumns columns (tableRows (probeTable probe))))
+
+    -- | 记录每次缺索引探测
+    lookupByColumn table column _ = ProbeStorage $ \probe -> do
+        recordCall probe ("lookup:" ++ table ++ "." ++ column)
+        pure (Right NoIndex)
 
     parallelShards = ProbeStorage (pure . probeWidth)
 
