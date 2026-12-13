@@ -411,18 +411,9 @@ impl DiskBTree {
         Ok(())
     }
 
-    /// 树是空的吗（只看最左叶子，不用整树遍历）
+    /// 删除会留下空叶页，沿叶链找到首项才能判定非空
     pub fn is_empty(&mut self) -> io::Result<bool> {
-        let Some(mut id) = self.root()? else {
-            return Ok(true);
-        };
-        loop {
-            let node = self.load(id)?;
-            if node.kind == NODE_LEAF {
-                return Ok(node.keys.is_empty());
-            }
-            id = node.values[0];
-        }
+        Ok(self.scan_up_to(None, None, 1)?.is_empty())
     }
 
     /// 按 key 取第一个位置

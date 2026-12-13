@@ -129,7 +129,7 @@ data Request
     | ReqMvccFinishRead String
     | ReqMvccRead String [(String, Maybe [String])] (Maybe SnapshotSlice)
     | ReqMvccLock String [TxnOp] [String]
-    | ReqMvccPreview String [String]
+    | ReqMvccPreview String [String] Bool
     | ReqMvccCommit String String
     | ReqMvccRollback String
     | ReqAlterDomain String [SchemaColumn] String
@@ -293,7 +293,7 @@ instance ToJSON Request where
         ]
             ++ ["slice" .= spec | Just spec <- [slice]]
     toJSON (ReqMvccLock token ops dependencies) = object ["method" .= ("mvcc_lock" :: T.Text), "transaction" .= token, "ops" .= ops, "reads" .= dependencies]
-    toJSON (ReqMvccPreview token tables) = object ["method" .= ("mvcc_preview" :: T.Text), "transaction" .= token, "tables" .= tables]
+    toJSON (ReqMvccPreview token tables changedOnly) = object ["method" .= ("mvcc_preview" :: T.Text), "transaction" .= token, "tables" .= tables, "changed_only" .= changedOnly]
     toJSON (ReqMvccCommit token checkpoint) = object ["method" .= ("mvcc_commit" :: T.Text), "transaction" .= token, "checkpoint" .= checkpoint, "ops" .= ([] :: [TxnOp])]
     toJSON (ReqMvccRollback token) = object ["method" .= ("mvcc_rollback" :: T.Text), "transaction" .= token]
     toJSON ReqDomainSnapshot = object ["method" .= ("domain_snapshot" :: T.Text)]

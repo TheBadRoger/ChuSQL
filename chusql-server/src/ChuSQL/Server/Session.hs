@@ -44,6 +44,8 @@ import ChuSQL.Core.Protocol (
     Account (..),
     QueryResult (..),
     Request (..),
+    SnapshotRange (..),
+    SnapshotSlice (..),
     TxnOp (..),
     queryResultJson,
  )
@@ -111,6 +113,7 @@ data Transaction = Transaction
     , txStatements :: [Statement]
     , txScope :: TransactionScope
     , txSerializable :: Bool
+    , txPartial :: [(String, Int)]
     , txLoaded :: [(String, Maybe [String])]
     , txStarted :: Word64
     , txActivity :: Word64
@@ -479,7 +482,7 @@ beginAuthorized session serializable sources = do
                                 pure (either (Left . engineErrorCode) (const (Left err)) released)
                             Right guard -> do
                                 now <- getMonotonicTimeNSec
-                                writeIORef (ssTransaction session) (Just (Transaction db db [] [] guard serializable (if isJust token then [] else [(name, Nothing) | (name, _) <- db]) now now))
+                                writeIORef (ssTransaction session) (Just (Transaction db db [] [] guard serializable [] (if isJust token then [] else [(name, Nothing) | (name, _) <- db]) now now))
                                 pure (Right (emptyResult (Just current)))
 
 -- | 提交：把快照差分交给存储层应用，成功才结束事务
@@ -527,7 +530,10 @@ commitMvcc session current transaction token = do
     backend <- currentBackend session
     let modified = changedTables (txBase transaction) (txStaged transaction)
         names = modified ++ domainDependencies (txBase transaction) modified
-    preview <- bePreviewTransaction backend token names
+        changedOnly = case modified of
+            [name] -> isJust (lookup name (txPartial transaction))
+            _ -> False
+    preview <- bePreviewTransaction backend token names changedOnly
     case preview of
         Left err -> pure (Left (engineErrorCode err))
         Right (checkpoint, candidate) -> do
@@ -751,6 +757,11 @@ loadTransaction session statement transaction = case txToken transaction of
         let base = txBase transaction
             sources = map lastTablePart (queryTables statement)
             wanted = sources ++ domainDependencies base sources
+            partial = txPartial transaction
+            point = case statement of
+                Update{} -> Engine.writePoint base statement
+                Delete{} -> Engine.writePoint base statement
+                _ -> Nothing
         requirements <- case scopeDdl (T.unpack current) statement of
             Right scoped | queryStatement scoped -> do
                 plan <- cachedQuery session base scoped
@@ -764,35 +775,55 @@ loadTransaction session statement transaction = case txToken transaction of
             Right (requirementsByTable, slice) -> do
                 let selected = [(name, fromMaybe Nothing (lookup name requirementsByTable)) | (name, _) <- base, name `elem` wanted]
                     -- \| 列不足时升级为完整原始行，写入总是要求完整行
+                    needed (name, _) | isJust (lookup name partial) = Just (name, Nothing)
                     needed (name, columns) = case lookup name (txLoaded transaction) of
                         Nothing -> Just (name, columns)
                         Just Nothing -> Nothing
                         Just (Just loaded) | maybe False (all (`elem` loaded)) columns -> Nothing
                         _ -> Just (name, Nothing)
                     names = mapMaybe needed selected
-                    readSlice = case (slice, selected) of
-                        (Just (table, key), [(name, _)]) | name == table, isNothing (lookup name (txLoaded transaction)) -> Just key
+                    -- | 局部读取不能覆盖已有暂存行
+                    fresh name = map fst selected == [name] && isNothing (lookup name partial) && isNothing (lookup name (txLoaded transaction))
+                    readSlice = case slice of
+                        Just (table, spec) | fresh table -> Just spec
+                        _ -> Nothing
+                    writeKey = case point of
+                        Just (table, key) | fresh table -> Just (table, key)
                         _ -> Nothing
                 if null names
                     then pure (Right (transaction, txStaged transaction))
                     else do
                         backend <- currentBackend session
-                        result <- beReadTransaction backend token names readSlice
-                        pure $ case result of
-                            Left err -> Left (engineErrorCode err)
-                            Right tables -> do
-                                first engineErrorCode (validateDependencies [(name, table) | (name, table) <- base, name `elem` map fst names] tables)
-                                -- \| 将原始行补入未加载或只加载部分列的位置
-                                let merge db = [(name, fromMaybe table (lookup name tables)) | (name, table) <- db]
-                                    view = merge (txStaged transaction)
-                                    loaded = transaction
-                                        { txBase = merge base
-                                        , txStaged = view
-                                        , txSavepoints = [(name, merge saved, statements) | (name, saved, statements) <- txSavepoints transaction]
-                                        , txLoaded = names ++ filter ((`notElem` map fst names) . fst) (txLoaded transaction)
-                                        }
-                                -- 局部结果只供本语句使用，不补入事务和保存点。
-                                Right (if isJust readSlice then transaction else loaded, view)
+                        (result, targeted) <- case writeKey of
+                            Nothing -> (,Nothing) <$> beReadTransaction backend token names readSlice
+                            Just (table, key) -> do
+                                let edge = Just (VInt key, True)
+                                    spec = SnapshotSlice (Just (SnapshotRange "id" edge edge)) Nothing
+                                rows <- beReadTransaction backend token names (Just spec)
+                                case rows of
+                                    Right tables | Just found <- lookup table tables, length (tableRows found) > 1 ->
+                                        (,Nothing) <$> beReadTransaction backend token names Nothing
+                                    _ -> pure (rows, writeKey)
+                        pure $ do
+                            tables <- first engineErrorCode result
+                            first engineErrorCode (validateDependencies [(name, table) | (name, table) <- base, name `elem` map fst names] tables)
+                            -- | 补读时把暂存修改放回原位，删除行不再补回
+                            let restore name saved original = case lookup name partial of
+                                    Nothing -> original
+                                    Just key -> original{tableRows = concatMap (overlay key (tableRows saved)) (tableRows original)}
+                                -- | 同一键只对应一条原始行
+                                overlay key saved row = if rowKey row == Just key then saved else [row]
+                                -- | 原始快照、当前视图和保存点分别恢复
+                                merge db = [(name, maybe table (restore name table) (lookup name tables)) | (name, table) <- db]
+                                view = merge (txStaged transaction)
+                                loaded = transaction
+                                    { txBase = [(name, fromMaybe table (lookup name tables)) | (name, table) <- base]
+                                    , txStaged = view
+                                    , txSavepoints = [(name, merge saved, statements) | (name, saved, statements) <- txSavepoints transaction]
+                                    , txPartial = maybe [] pure targeted ++ filter ((`notElem` map fst names) . fst) partial
+                                    , txLoaded = (if isJust targeted then [] else names) ++ filter ((`notElem` map fst names) . fst) (txLoaded transaction)
+                                    }
+                            Right (if isJust readSlice then transaction else loaded, view)
 
 -- 自动提交语句同样拥有快照和原子提交边界。
 runAutocommit :: Session -> Statement -> IO (Either SessionError QueryResult)
@@ -828,7 +859,13 @@ stageMvcc session transaction = case txToken transaction of
     Just token -> do
         backend <- currentBackend session
         let modified = changedTables (txBase transaction) (txStaged transaction)
-            ops = [TxnReplace name (tableRows table) | (name, table) <- txStaged transaction, name `elem` modified]
+            -- | 单行修改沿用先删后写的提交顺序
+            changes (name, table) = case lookup name (txPartial transaction) of
+                Just key -> TxnDelete name [key] : [TxnUpsert name rows | not (null rows)]
+                Nothing -> [TxnReplace name rows]
+              where
+                rows = tableRows table
+            ops = concatMap changes [(name, table) | (name, table) <- txStaged transaction, name `elem` modified]
             dependencies = nub (map lastTablePart (concatMap queryTables (txStatements transaction)))
         fmap (first engineErrorCode) (beStageTransaction backend token ops dependencies)
 

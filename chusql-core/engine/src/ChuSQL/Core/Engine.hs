@@ -1,7 +1,8 @@
-module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, executeWriteM, validateTableRows) where
+module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writePoint, executeWriteM, validateTableRows) where
 
 import ChuSQL.Core.Engine.Algebra.Eval (evalCondForRowM, evalExprM)
-import ChuSQL.Core.Engine.Algebra.Expr (evalCondForRow, evalExpr)
+import ChuSQL.Core.Engine.Algebra.Expr (evalCondForRow, evalExpr, hasSubquery)
+import ChuSQL.Core.Engine.Algebra.Optimize (scanBounds)
 import ChuSQL.Core.Engine.Domain
 import ChuSQL.Core.Engine.Runtime.Dependencies (domainDependencies, queryTables, typeDependencies, validateDependencies)
 import ChuSQL.Core.Engine.Runtime.Query (bindQuery, executeQueryM)
@@ -88,6 +89,23 @@ bindWrite db statement = case statement of
         AddColumn _ (_, column) -> [columnType column]
         AlterColumnType _ _ ty -> [ty]
         _ -> []
+
+-- | 只缩小无需跨行校验或再次读表的写入
+writePoint :: Database -> Statement -> Maybe (String, Int)
+writePoint db statement = do
+    BoundWrite catalog [_] action <- either (const Nothing) Just (bindWrite db statement)
+    (target, predicate@Eq{}) <- case action of
+        UpdateAction name (UpdatePlan _ assignments (Just condition) _ _)
+            | all local assignments -> Just (name, condition)
+        DeleteAction name _ (Just condition) -> Just (name, condition)
+        _ -> Nothing
+    ("id", Just (VInt key, True), _) <- scanBounds catalog Nothing target predicate
+    column <- lookup target catalog >>= lookup "id" . tableCols
+    if columnType column `elem` [CInt, CBigInt, CSmallInt] then Just (target, key) else Nothing
+  where
+    -- | 改键或改唯一列时仍需检查整表
+    local (BoundAssignment _ name column expression) =
+        name /= "id" && not (columnUnique column || columnPrimaryKey column || hasSubquery expression)
 
 -- | 复查结构后执行可复用的绑定写计划
 executeWriteM :: (MonadStorage m) => BoundWrite -> m (Either String [Row])

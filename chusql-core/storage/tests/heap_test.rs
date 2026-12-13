@@ -15,6 +15,33 @@ fn row(pairs: &[(&str, serde_json::Value)]) -> Row {
     m
 }
 
+/// 最左叶页清空后重开不能重复填充其余键
+#[test]
+fn reopen_after_deleting_left_leaves_keeps_index_multiplicity() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("items.db");
+    let indexes = [
+        ("id".into(), dir.path().join("items.idx")),
+        ("code".into(), dir.path().join("items.code.idx")),
+    ];
+    let rows: Vec<_> = (0..40)
+        .map(|id| row(&[("id", json!(id)), ("code", json!(id / 2))]))
+        .collect();
+    {
+        let mut heap = HeapTable::open_with_indexes(&path, &indexes, DEFAULT_PAGE_SIZE, 4, 8)?;
+        heap.replace_all(&rows)?;
+        heap.delete_by_keys(&(0..38).collect::<Vec<_>>())?;
+        heap.flush()?;
+    }
+    for _ in 0..2 {
+        let mut heap = HeapTable::open_with_indexes(&path, &indexes, DEFAULT_PAGE_SIZE, 4, 8)?;
+        assert_eq!(heap.scan()?, rows[38..]);
+        assert_eq!(heap.get_all_by_column_key("id", 39)?, rows[39..]);
+        assert_eq!(heap.get_all_by_column_key("code", 19)?, rows[38..]);
+    }
+    Ok(())
+}
+
 /// 索引读失败时删除报错且保留数据
 #[test]
 fn delete_propagates_index_read_errors() {

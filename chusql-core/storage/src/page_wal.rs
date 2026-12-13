@@ -183,9 +183,10 @@ impl PageWal {
         self.failed = true;
         let temporary = sidecar(&self.path, ".pages.pending");
         let metadata = sidecar(&self.path, ".pages");
-        let mut file = File::create(&temporary)?;
+        let mut file = io::BufWriter::new(File::create(&temporary)?);
         serde_json::to_writer(&mut file, &self.state).map_err(io::Error::other)?;
-        file.sync_all()?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
         drop(file);
         std::fs::rename(&temporary, &metadata)?;
         sync_parent(&metadata)?;

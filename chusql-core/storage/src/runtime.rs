@@ -358,7 +358,7 @@ impl Server {
     }
 
     /// 把一条 WAL 操作落到磁盘
-    fn apply_op(&self, op: &WalOp) -> std::io::Result<()> {
+    fn apply_op(&self, op: &WalOp, deleted: &mut Vec<Row>) -> std::io::Result<()> {
         match op {
             WalOp::Migrate {
                 table,
@@ -535,9 +535,9 @@ impl Server {
                 Ok(())
             }
             WalOp::DeleteKeys { table, keys } => {
-                let deleted = self.with_table(table, |t| t.delete_by_keys(keys))?;
+                *deleted = self.with_table(table, |t| t.delete_by_keys(keys))?;
                 let mut c = self.catalog.lock().unwrap();
-                c.record_delete(table, &deleted);
+                c.record_delete(table, deleted);
                 Ok(())
             }
             WalOp::ReplaceAll { table, rows } => {
@@ -1076,8 +1076,9 @@ impl Server {
         let commit_lsn = wal.append_group(&ops)?;
         self.recovery_required.store(true, Ordering::Release);
         self.page_lsn.store(commit_lsn, Ordering::Release);
+        let mut deleted = Vec::new();
         for op in ops.iter() {
-            self.apply_op(op)?;
+            self.apply_op(op, &mut deleted)?;
         }
         for op in ops.iter() {
             self.flush_op_tables(op)?;
@@ -1094,7 +1095,7 @@ impl Server {
         }) {
             self.flush_all_tables()?;
         }
-        self.publish_changed_mvcc(commit_lsn, &ops)?;
+        self.publish_changed_mvcc(commit_lsn, &ops, &deleted)?;
         wal.write_checkpoint(commit_lsn)?;
         wal.truncate_before(commit_lsn)?;
         self.recovery_required.store(false, Ordering::Release);
@@ -1128,12 +1129,34 @@ impl Server {
         self.mvcc.publish(csn, self.version_tables()?)
     }
 
-    /// 普通提交只扫描受影响表，账号组保留完整目录同步
-    fn publish_changed_mvcc(&self, csn: u64, ops: &[WalOp]) -> std::io::Result<()> {
+    /// 同键写入复用已刷盘行，无法对齐时按堆重建
+    fn publish_changed_mvcc(
+        &self,
+        csn: u64,
+        ops: &[WalOp],
+        deleted: &[Row],
+    ) -> std::io::Result<()> {
         if ops.iter().any(|op| matches!(op, WalOp::Accounts { .. })) {
             return self.publish_mvcc(csn);
         }
         let schemas = self.catalog_schemas();
+        let keyed = match ops {
+            [WalOp::DeleteKeys { table, .. }] => Some((table, &[][..])),
+            [
+                WalOp::DeleteKeys { table, .. },
+                WalOp::InsertBatch {
+                    table: target,
+                    rows,
+                },
+            ] if table == target => Some((table, rows.as_slice())),
+            _ => None,
+        };
+        if let Some((name, inserted)) = keyed
+            && let Some(schema) = schemas.iter().find(|s| s.table == *name)
+            && self.mvcc.publish_keyed(csn, schema, deleted, inserted)?
+        {
+            return Ok(());
+        }
         let tables = schemas
             .iter()
             .filter(|schema| {
@@ -1278,7 +1301,7 @@ impl Server {
             log_debug!(core, "WAL record already applied, skipping");
             return Ok(());
         }
-        self.apply_op(op)
+        self.apply_op(op, &mut Vec::new())
     }
 
     /// 这条操作对应的数据是不是已经落盘了
@@ -2851,6 +2874,7 @@ impl Server {
             Request::MvccPreview {
                 transaction,
                 tables,
+                changed_only,
             } => {
                 let schemas = self
                     .catalog_schemas()
@@ -2861,16 +2885,16 @@ impl Server {
                             .is_none_or(|names| names.contains(&schema.table))
                     })
                     .collect::<Vec<_>>();
-                let result =
-                    self.mvcc
-                        .preview(&transaction, schemas.clone())
-                        .and_then(|(rows, _)| {
-                            Ok(Response::DomainSnapshot {
-                                schemas,
-                                rows,
-                                checkpoint: self.domain_checkpoint()?,
-                            })
-                        });
+                let result = self
+                    .mvcc
+                    .preview(&transaction, schemas.clone(), changed_only)
+                    .and_then(|rows| {
+                        Ok(Response::DomainSnapshot {
+                            schemas,
+                            rows,
+                            checkpoint: self.domain_checkpoint()?,
+                        })
+                    });
                 match result {
                     Ok(response) => response,
                     Err(error) => Response::Error {
@@ -2959,7 +2983,6 @@ impl Server {
                         ));
                     }
                     let ops = self.mvcc.commit_ops(&transaction)?;
-                    self.mvcc.validate_commit(&transaction, &ops)?;
                     if !ops.is_empty() {
                         self.apply_transaction(&ops)?;
                     }
@@ -4758,6 +4781,86 @@ mod migration_tests {
     use std::sync::Barrier;
 
     // 在线迁移测试固定复制与切换之间的并发窗口。
+
+    /// 在每个持久化边界重开两次，核对堆、索引和快照
+    #[test]
+    fn keyed_commit_recovers_at_each_durable_boundary() -> std::io::Result<()> {
+        for stage in 0..=5 {
+            let directory = tempfile::tempdir()?;
+            let config = Config {
+                data_dir: directory.path().into(),
+                ..Config::default()
+            };
+            let server = Server::new(config.clone())?;
+            let table = "items".to_owned();
+            server.write_via_wal(WalOp::CreateTable {
+                table: table.clone(),
+                columns: vec![],
+                object_id: None,
+            })?;
+            let original: Vec<Row> = serde_json::from_value(json!([
+                {"id":1,"code":1}, {"id":2,"code":2}, {"id":3,"code":3}
+            ]))?;
+            server.write_via_wal(WalOp::InsertBatch {
+                table: table.clone(),
+                rows: original.clone(),
+            })?;
+            server.write_via_wal(WalOp::CreateIndex {
+                table: table.clone(),
+                column: "code".into(),
+            })?;
+            let changed: Row = serde_json::from_value(json!({"id":1,"code":7}))?;
+            let ops = [
+                WalOp::DeleteKeys {
+                    table: table.clone(),
+                    keys: vec![1, 3],
+                },
+                WalOp::InsertBatch {
+                    table: table.clone(),
+                    rows: vec![changed.clone()],
+                },
+            ];
+            let csn = server.wal.append_group(&ops)?;
+            server.page_lsn.store(csn, Ordering::Release);
+            let mut deleted = Vec::new();
+            for op in ops.iter().take(stage) {
+                server.apply_op(op, &mut deleted)?;
+                server.flush_op_tables(op)?;
+            }
+            if stage >= 3 {
+                server.publish_changed_mvcc(csn, &ops, &deleted)?;
+            }
+            if stage >= 4 {
+                server.wal.write_checkpoint(csn)?;
+            }
+            if stage >= 5 {
+                server.wal.truncate_before(csn)?;
+            }
+            drop(server);
+            let expected = vec![original[1].clone(), changed.clone()];
+            for _ in 0..2 {
+                let reopened = Server::new(config.clone())?;
+                reopened.recover_wal()?;
+                reopened.with_existing_table(&table, |heap| {
+                    assert_eq!(heap.scan()?, expected, "stage {stage}");
+                    assert_eq!(heap.get_by_key(1)?.as_ref(), Some(&changed));
+                    assert_eq!(heap.get_by_key(3)?, None);
+                    assert!(heap.get_all_by_column_key("code", 1)?.is_empty());
+                    assert_eq!(
+                        heap.get_all_by_column_key("code", 7)?,
+                        std::slice::from_ref(&changed)
+                    );
+                    Ok(())
+                })?;
+                let (token, rows, current) =
+                    reopened.mvcc.begin(reopened.catalog_schemas(), false)?;
+                assert_eq!(current, csn);
+                assert_eq!(rows[0].1, expected);
+                reopened.mvcc.finish(&token)?;
+            }
+        }
+        Ok(())
+    }
 
     /// 在影子复制后写入并验证切换与旧快照回收
     #[test]

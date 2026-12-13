@@ -68,7 +68,7 @@ data Backend = Backend
     , beBeginTransaction :: Bool -> Maybe [String] -> IO (Either String (Maybe String, Database))
     , beReadTransaction :: String -> [(String, Maybe [String])] -> Maybe SnapshotSlice -> IO (Either String Database)
     , beStageTransaction :: String -> [TxnOp] -> [String] -> IO (Either String ())
-    , bePreviewTransaction :: String -> [String] -> IO (Either String (String, Database))
+    , bePreviewTransaction :: String -> [String] -> Bool -> IO (Either String (String, Database))
     , beCommitTransaction :: String -> String -> IO (Either String ())
     , beFinishRead :: String -> IO (Either String ())
     , beRollbackTransaction :: String -> IO (Either String ())
@@ -122,8 +122,8 @@ ipcBackend = do
                         RespError err -> Left err
                         _ -> Left "unexpected MVCC read response"
                 , beStageTransaction = \token ops dependencies -> transactionRequest current (ReqMvccLock token ops dependencies)
-                , bePreviewTransaction = \token names -> do
-                    response <- sendRequest (ReqInDatabase current (ReqMvccPreview token names))
+                , bePreviewTransaction = \token names changedOnly -> do
+                    response <- sendRequest (ReqInDatabase current (ReqMvccPreview token names changedOnly))
                     pure $ case response of
                         RespDomainSnapshot infos rows checkpoint -> (,) checkpoint <$> snapshotDatabase infos rows
                         RespError err -> Left err
@@ -222,7 +222,7 @@ memoryBackendWith trusted name ref =
         , beBeginTransaction = \_ _ -> fmap (fmap (Nothing,)) (beSnapshot (memoryBackend name ref))
         , beReadTransaction = \_ _ _ -> pure (Left "MVCC unavailable for memory backend")
         , beStageTransaction = \_ _ _ -> pure (Left "MVCC unavailable for memory backend")
-        , bePreviewTransaction = \_ _ -> pure (Left "MVCC unavailable for memory backend")
+        , bePreviewTransaction = \_ _ _ -> pure (Left "MVCC unavailable for memory backend")
         , beCommitTransaction = \_ _ -> pure (Left "MVCC unavailable for memory backend")
         , beFinishRead = \_ -> pure (Left "MVCC unavailable for memory backend")
         , beRollbackTransaction = \_ -> pure (Left "MVCC unavailable for memory backend")

@@ -2427,7 +2427,7 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
                             _ -> expectationFailure "expected a storage snapshot"
                         pure result
                     , beStageTransaction = \_ _ _ -> fail "unexpected lock request"
-                    , bePreviewTransaction = \_ _ -> fail "unexpected commit preview"
+                    , bePreviewTransaction = \_ _ _ -> fail "unexpected commit preview"
                     , beCommitTransaction = \_ _ -> fail "unexpected write commit"
                     , beWithDatabase = tracked . beWithDatabase backend
                     }
@@ -2526,8 +2526,82 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         check "SELECT name FROM items WHERE id = 2" [[VStr "two"]]
         check "SELECT name FROM items ORDER BY id" [[VStr "one"], [VStr "two"]]
         _ <- mustSql session "COMMIT"
-        (map fst <$> readIORef readsSeen) `shouldReturn` [point 1, point 3, point 1, point 2, Nothing]
+        (map fst <$> readIORef readsSeen) `shouldReturn` [point 1, point 3, point 1, point 2, point 2, Nothing]
         check "SELECT (SELECT COUNT(*) FROM items) AS n FROM items WHERE id = 1" [[VInt 2]]
+
+    it "transfers only the target row for point writes and checks full unique edits" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT PRIMARY KEY, code INT UNIQUE, qty INT NOT NULL CHECK (qty > 0), total INT)")
+        mustRun (beStatement alpha "INSERT INTO items (id, code, qty, total) VALUES (1, 10, 1, 0), (2, 20, 2, 0), (3, 30, 3, 0)")
+        counts <- newIORef []
+        writes <- newIORef []
+        -- | 分别记录快照和提交预览传回的行数
+        let record tables = modifyIORef' counts (++ [sum [length (tableRows t) | (_, t) <- tables]])
+            -- | 切库后保留写入观察点
+            tracked backend =
+                backend
+                    { beReadTransaction = \token names slice -> do
+                        result <- beReadTransaction backend token names slice
+                        mapM_ record result
+                        pure result
+                    , beStageTransaction = \token ops deps -> do
+                        writeIORef writes ops
+                        beStageTransaction backend token ops deps
+                    , bePreviewTransaction = \token names partial -> do
+                        result <- bePreviewTransaction backend token names partial
+                        mapM_ (record . snd) result
+                        pure result
+                    , beWithDatabase = tracked . beWithDatabase backend
+                    }
+        settings <- tempSettingsPath "point-writes"
+        session <- newSession (tracked alpha) (T.pack testDatabaseName) settings
+        _ <- mustSql session "USE alpha"
+        _ <- mustSql session "UPDATE items SET qty = qty + 3, total = qty + 1 WHERE id = 1"
+        readIORef counts `shouldReturn` [1, 1]
+        ops <- readIORef writes
+        case ops of
+            [TxnDelete "items" [1], TxnUpsert "items" [row]] -> lookup "total" row `shouldBe` Just (VInt 5)
+            _ -> expectationFailure (show ops)
+        _ <- mustSql session "DELETE FROM items WHERE id = 3"
+        readIORef counts `shouldReturn` [1, 1, 1, 0]
+        readIORef writes `shouldReturn` [TxnDelete "items" [3]]
+        _ <- mustSql session "UPDATE items SET qty = 7 WHERE id = 99"
+        readIORef writes `shouldReturn` []
+        runStatementCoded session "UPDATE items SET qty = 0 WHERE id = 1" >>= (`shouldSatisfy` isLeftResult)
+        runStatementCoded session "UPDATE items SET code = 20 WHERE id = 1" >>= (`shouldSatisfy` isLeftResult)
+        _ <- mustSql session "UPDATE items SET code = 30 - code"
+        (qrRows <$> mustSql session "SELECT id, code, qty, total FROM items")
+            `shouldReturn` [[VInt 2, VInt 10, VInt 2, VInt 0], [VInt 1, VInt 20, VInt 4, VInt 5]]
+
+    it "restores partial deletes across savepoints and merges independent point writes" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT, qty INT)")
+        mustRun (beStatement alpha "INSERT INTO items (id, qty) VALUES (1, 11), (2, 22), (3, 33)")
+        settings <- tempSettingsPath "point-savepoints"
+        session <- newSession alpha (T.pack testDatabaseName) settings
+        _ <- mustSql session "USE alpha"
+        _ <- mustSql session "BEGIN"
+        _ <- mustSql session "SAVEPOINT original"
+        _ <- mustSql session "DELETE FROM items WHERE id = 2"
+        _ <- mustSql session "SAVEPOINT deleted"
+        -- | 补读整表时按各保存点的原始行序合并
+        let check values = (qrRows <$> mustSql session "SELECT qty FROM items") `shouldReturn` [[VInt n] | n <- values]
+        check [11, 33]
+        _ <- mustSql session "UPDATE items SET qty = 44 WHERE id = 1"
+        _ <- mustSql session "ROLLBACK TO deleted"
+        check [11, 33]
+        _ <- mustSql session "ROLLBACK TO original"
+        check [11, 22, 33]
+        _ <- mustSql session "COMMIT"
+        _ <- mustSql session "BEGIN"
+        _ <- mustSql session "UPDATE items SET qty = 45 WHERE id = 1"
+        mustRun (beStatement alpha "UPDATE items SET qty = 55 WHERE id = 2")
+        _ <- mustSql session "COMMIT"
+        (qrRows <$> mustSql session "SELECT qty FROM items ORDER BY id") `shouldReturn` [[VInt 45], [VInt 55], [VInt 33]]
 
     it "keeps snapshot ranges in heap order with and without secondary indexes" $ withIpcStorage $ do
         base <- ipcBackend

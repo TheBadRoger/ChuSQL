@@ -241,6 +241,8 @@ pub enum Request {
     MvccPreview {
         transaction: String,
         #[serde(default)]
+        changed_only: bool,
+        #[serde(default)]
         tables: Option<Vec<String>>,
     },
     MvccCommit {
