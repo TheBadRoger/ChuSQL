@@ -568,6 +568,7 @@ wireColumn name col =
         , scPrimaryKey = columnPrimaryKey col
         , scUnique = columnUnique col
         , scCheck = columnCheck col
+        , scReference = columnReference col
         }
 
 -- | 系统库名，账号、角色与授权表住在这里

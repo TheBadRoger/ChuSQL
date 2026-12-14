@@ -44,13 +44,14 @@ data SchemaColumn = SchemaColumn
     , scPrimaryKey :: Bool
     , scUnique :: Bool
     , scCheck :: Maybe String
+    , scReference :: Maybe (String, String, Bool)
     }
     deriving (Show, Eq)
 
 -- | 列编码成 JSON
 instance ToJSON SchemaColumn where
     toJSON sc =
-        object
+        object $
             [ "name" .= scName sc
             , "ty" .= scType sc
             , "nullable" .= scNullable sc
@@ -60,6 +61,7 @@ instance ToJSON SchemaColumn where
             , "unique" .= scUnique sc
             , "check" .= scCheck sc
             ]
+            ++ ["references" .= ref | Just ref <- [scReference sc]]
 
 -- | JSON 解回列
 instance FromJSON SchemaColumn where
@@ -73,7 +75,7 @@ instance FromJSON SchemaColumn where
         pk <- o .:? "primary_key" .!= False
         uniq <- o .:? "unique" .!= False
         chk <- o .:? "check"
-        pure (SchemaColumn n t nullable def auto pk uniq chk)
+        SchemaColumn n t nullable def auto pk uniq chk <$> o .:? "references"
 
 -- | 单表快照先按区间筛选，再按原始行序截断
 data SnapshotSlice = SnapshotSlice (Maybe SnapshotRange) (Maybe Int) deriving (Show, Eq)

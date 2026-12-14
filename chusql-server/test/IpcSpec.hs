@@ -30,6 +30,90 @@ import qualified Data.Text as T
 -- | 同一进程里开两个库：会话之间不串数据，也不互相挡路
 ipcConcurrencySpec :: Spec
 ipcConcurrencySpec = describe "server backend on the real storage" $ do
+    forM_ [True, False] $ \insertFirst ->
+        it ("rechecks foreign keys against the winning commit, insert first = " ++ show insertFirst) $ withIpcStorage $ do
+            base <- ipcBackend
+            mustRun (beStatement base "CREATE DATABASE alpha")
+            let alpha = beWithDatabase base "alpha"
+            settings <- tempSettingsPath "foreign-commit"
+            writer <- newSession alpha "alpha" settings
+            remover <- newSession alpha "alpha" settings
+            forM_ [writer, remover] $ \session -> void (mustSql session "USE alpha")
+            _ <- mustSql writer "CREATE TABLE customers (id INT PRIMARY KEY)"
+            _ <- mustSql writer "CREATE TABLE purchases (id INT PRIMARY KEY, customer INT REFERENCES customers(id))"
+            _ <- mustSql writer "INSERT INTO customers (id) VALUES (1)"
+            forM_ [writer, remover] $ \session -> void (mustSql session "BEGIN")
+            _ <- mustSql writer "INSERT INTO purchases (id, customer) VALUES (1, 1), (2, NULL)"
+            _ <- mustSql remover "DELETE FROM customers WHERE id = 1"
+            let (winner, loser) = if insertFirst then (writer, remover) else (remover, writer)
+            _ <- mustSql winner "COMMIT"
+            failureCode <$> runStatementCoded loser "COMMIT" `shouldReturn` "serialization_failure"
+            _ <- mustSql loser "ROLLBACK"
+            (qrRows <$> mustSql winner "SELECT id FROM customers") `shouldReturn` [[VInt 1] | insertFirst]
+            (qrRows <$> mustSql winner "SELECT id FROM purchases ORDER BY id") `shouldReturn` (if insertFirst then [[VInt 1], [VInt 2]] else [])
+
+    it "commits independent point reads but rejects a phantom in a previous empty range" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        settings <- tempSettingsPath "narrow-reads"
+        session <- newSession alpha "alpha" settings
+        _ <- mustSql session "USE alpha"
+        _ <- mustSql session "CREATE TABLE items (id INT PRIMARY KEY)"
+        _ <- mustSql session "CREATE TABLE actions (id INT PRIMARY KEY)"
+        _ <- mustSql session "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        _ <- mustSql session "SELECT id FROM items WHERE id = 1"
+        mustRun (beStatement alpha "INSERT INTO items (id) VALUES (2)")
+        _ <- mustSql session "INSERT INTO actions (id) VALUES (1)"
+        _ <- mustSql session "COMMIT"
+        _ <- mustSql session "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE"
+        _ <- mustSql session "SELECT id FROM items WHERE id > 2 AND id <= 5"
+        mustRun (beStatement alpha "INSERT INTO items (id) VALUES (5)")
+        _ <- mustSql session "INSERT INTO actions (id) VALUES (2)"
+        failureCode <$> runStatementCoded session "COMMIT" `shouldReturn` "serialization_failure"
+        _ <- mustSql session "ROLLBACK"
+        (qrRows <$> mustSql session "SELECT id FROM actions") `shouldReturn` [[VInt 1]]
+
+    it "rejects write skew when two transactions read opposite keys" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        settings <- tempSettingsPath "write-skew"
+        first <- newSession alpha "alpha" settings
+        second <- newSession alpha "alpha" settings
+        forM_ [first, second] $ \session -> void (mustSql session "USE alpha")
+        _ <- mustSql first "CREATE TABLE shifts (id INT PRIMARY KEY, active INT)"
+        _ <- mustSql first "INSERT INTO shifts (id, active) VALUES (1, 1), (2, 1)"
+        forM_ [first, second] $ \session -> void (mustSql session "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        _ <- mustSql first "SELECT active FROM shifts WHERE id = 2"
+        _ <- mustSql second "SELECT active FROM shifts WHERE id = 1"
+        _ <- mustSql first "UPDATE shifts SET active = 0 WHERE id = 1"
+        _ <- mustSql second "UPDATE shifts SET active = 0 WHERE id = 2"
+        _ <- mustSql first "COMMIT"
+        failureCode <$> runStatementCoded second "COMMIT" `shouldReturn` "serialization_failure"
+        _ <- mustSql second "ROLLBACK"
+        (qrRows <$> mustSql first "SELECT SUM(active) FROM shifts") `shouldReturn` [[VInt 1]]
+
+    it "restores cascaded rows at a savepoint and publishes them together" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        settings <- tempSettingsPath "savepoint-cascade"
+        session <- newSession alpha "alpha" settings
+        let run = void . mustSql session
+        mapM_ run
+            [ "USE alpha", "CREATE TABLE p (id INT PRIMARY KEY)"
+            , "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE)"
+            , "INSERT INTO p (id) VALUES (1)", "INSERT INTO c (id, pid) VALUES (10, 1)"
+            , "BEGIN", "SAVEPOINT keep_rows", "DELETE FROM p WHERE id = 1"
+            ]
+        (qrRows <$> mustSql session "SELECT id FROM c") `shouldReturn` []
+        run "ROLLBACK TO keep_rows"
+        (qrRows <$> mustSql session "SELECT id FROM c") `shouldReturn` [[VInt 10]]
+        run "DELETE FROM p WHERE id = 1"
+        run "COMMIT"
+        (qrRows <$> mustSql session "SELECT id FROM c") `shouldReturn` []
+
     it "creates only missing privilege tables using the current catalog" $ withIpcStorage $ do
         base <- ipcBackend
         attempts <- newIORef []

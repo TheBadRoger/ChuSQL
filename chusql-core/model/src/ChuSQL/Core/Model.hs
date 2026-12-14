@@ -106,28 +106,29 @@ data Column = Column
     , columnUnique :: Bool
     , columnPrimaryKey :: Bool
     , columnCheck :: Maybe String
+    , columnReference :: Maybe (String, String, Bool)
     }
     deriving (Eq)
 
 -- | 普通可空列
 plainColumn :: ColumnType -> Column
-plainColumn t = Column t True Nothing False False False Nothing
+plainColumn t = Column t True Nothing False False False Nothing Nothing
 
 -- | 普通整型列的匹配模式
 pattern TInt :: Column
-pattern TInt <- Column CInt _ _ _ _ _ _
+pattern TInt <- Column CInt _ _ _ _ _ _ _
     where
         TInt = plainColumn CInt
 
 -- | 普通字符串列的匹配模式
 pattern TStr :: Column
-pattern TStr <- Column CStr _ _ _ _ _ _
+pattern TStr <- Column CStr _ _ _ _ _ _ _
     where
         TStr = plainColumn CStr
 
 -- | 普通布尔列的匹配模式
 pattern TBool :: Column
-pattern TBool <- Column CBool _ _ _ _ _ _
+pattern TBool <- Column CBool _ _ _ _ _ _ _
     where
         TBool = plainColumn CBool
 
@@ -284,7 +285,7 @@ plain = positive
 
 -- | 写出普通列就只说类型名，带约束才补在后面
 instance Show Column where
-    show c = typeLabel (columnType c) ++ notNull ++ def ++ auto ++ uni ++ key ++ check
+    show c = typeLabel (columnType c) ++ notNull ++ def ++ auto ++ uni ++ key ++ check ++ reference
       where
         notNull = if columnNullable c then "" else " NOT NULL"
         def = maybe "" (\v -> " DEFAULT " ++ show v) (columnDefault c)
@@ -292,6 +293,9 @@ instance Show Column where
         uni = if columnUnique c then " UNIQUE" else ""
         key = if columnPrimaryKey c then " PRIMARY KEY" else ""
         check = maybe "" (\s -> " CHECK (" ++ s ++ ")") (columnCheck c)
+        reference = case columnReference c of
+            Nothing -> ""
+            Just (parent, field, cascade) -> " REFERENCES " ++ parent ++ "(" ++ field ++ ")" ++ if cascade then " ON DELETE CASCADE" else ""
 
 -- | 类型大类
 data TypeClass

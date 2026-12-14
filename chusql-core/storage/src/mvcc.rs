@@ -213,6 +213,8 @@ struct Transaction {
     schemas: Vec<TableSchemaWire>,
     serializable: bool,
     reads: BTreeSet<u64>,
+    // 缺少记录或读过整表时，按表检查。
+    ranges: HashMap<u64, Option<Vec<SnapshotRange>>>,
     held: BTreeMap<Key, bool>,
     waiting: HashSet<String>,
     aborted: Option<String>,
@@ -583,6 +585,37 @@ fn validate_key(state: &State, tx: &Transaction, key: &Key) -> io::Result<()> {
     Ok(())
 }
 
+/// 对比两个快照中命中区间的行号、版本与行序
+fn same_read(tx: &Transaction, id: u64, history: &History, current: u64) -> bool {
+    let Some(Some(bounds)) = tx.ranges.get(&id) else {
+        return false;
+    };
+    if bounds.is_empty()
+        || !tx.schemas.iter().any(|schema| {
+            schema.object_id == id
+                && schema.database_id == history.schema.database_id
+                && schema.table == history.schema.table
+                && schema.schema_version == history.schema.schema_version
+                && schema.columns == history.schema.columns
+        })
+    {
+        return false;
+    }
+    let Ok(ranges) = bounds
+        .iter()
+        .map(|bound| snapshot_range(&history.schema, bound))
+        .collect::<io::Result<Vec<_>>>()
+    else {
+        return false;
+    };
+    let selected = |csn| {
+        versions(history, csn)
+            .filter(|(_, version)| ranges.iter().any(|range| range.matches(&version.row)))
+            .map(|(row, version)| (row, version.value_begin, version.order))
+    };
+    selected(tx.snapshot).eq(selected(current))
+}
+
 /// 复查对象、行版本以及串行化读取依赖
 fn validate(state: &State, token: &str, writes: bool) -> io::Result<()> {
     let tx = state
@@ -597,12 +630,10 @@ fn validate(state: &State, token: &str, writes: bool) -> io::Result<()> {
     }
     if writes && tx.serializable {
         for id in &tx.reads {
-            if state
-                .durable
-                .tables
-                .get(id)
-                .is_none_or(|table| !table.live || table.changed > tx.snapshot)
-            {
+            if state.durable.tables.get(id).is_none_or(|table| {
+                !table.live
+                    || table.changed > tx.snapshot && !same_read(tx, *id, table, state.durable.csn)
+            }) {
                 return Err(io::Error::other(
                     "serialization_failure: serializable read changed",
                 ));
@@ -1265,6 +1296,11 @@ impl Mvcc {
                 },
             ));
         }
+        let ranges = schemas
+            .iter()
+            .filter(|s| serializable && selected.is_none_or(|names| names.contains(&s.table)))
+            .map(|s| (s.object_id, None))
+            .collect();
         state.transactions.insert(
             token.clone(),
             Transaction {
@@ -1272,6 +1308,7 @@ impl Mvcc {
                 schemas,
                 serializable,
                 reads: BTreeSet::new(),
+                ranges,
                 held: BTreeMap::new(),
                 waiting: HashSet::new(),
                 aborted: None,
@@ -1300,11 +1337,39 @@ impl Mvcc {
         if slice.is_some() && names.len() != 1 {
             return Err(io::Error::other("snapshot slice requires one table"));
         }
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
         validate(&state, token, false)?;
+        if let Some(tx) = state
+            .transactions
+            .get_mut(token)
+            .filter(|tx| tx.serializable)
+        {
+            for schema in tx.schemas.iter().filter(|s| names.contains(&s.table)) {
+                let entry = tx
+                    .ranges
+                    .entry(schema.object_id)
+                    .or_insert_with(|| Some(Vec::new()));
+                // 只缩小经过列类型校验的完整区间，范围过多时退回整表。
+                match (entry.as_mut(), slice) {
+                    (
+                        Some(ranges),
+                        Some(SnapshotSlice {
+                            range: Some(range),
+                            limit: None,
+                        }),
+                    ) if ranges.len() < 64 => {
+                        snapshot_range(schema, range)?;
+                        if !ranges.contains(range) {
+                            ranges.push(range.clone());
+                        }
+                    }
+                    _ => *entry = None,
+                }
+            }
+        }
         let tx = &state.transactions[token];
         let mut schemas = Vec::new();
         let mut tables = Vec::new();

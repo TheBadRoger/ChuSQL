@@ -404,6 +404,13 @@ impl Server {
         self.normalize_decimal_write(&mut op)?;
         self.validate_op(&op)?;
         self.validate_domains(&op)?;
+        if let WalOp::DeleteKeys { table, keys } = &op {
+            let mut group = self.cascade_deletes(table, keys)?;
+            if !group.is_empty() {
+                group.push(op);
+                return self.group_via_wal(&group);
+            }
+        }
         self.group_via_wal(std::slice::from_ref(&op))
     }
 
@@ -753,7 +760,8 @@ impl Server {
                 }
             }
         }
-        self.validate_insert_ids(ops)
+        self.validate_insert_ids(ops)?;
+        self.validate_references(ops)
     }
 
     /// 在写提交日志前完整写出新结构的堆和主索引

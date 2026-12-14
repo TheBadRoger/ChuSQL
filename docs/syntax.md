@@ -43,6 +43,25 @@ DELETE FROM notes WHERE id = 1;
 
 写入前检查类型、默认值和约束，检查失败保留原数据。表结构变更在显式事务之外执行。
 
+### 外键与删除
+
+在建表时用 `REFERENCES` 或单列 `FOREIGN KEY` 引用同库已有表的主键或唯一列。两列必须使用相同的整数或文本类型。创建者还需要父表的 SELECT 权限。子列可以为 NULL，非空值必须在父表中存在。
+
+```sql
+CREATE TABLE customers (id INT PRIMARY KEY);
+CREATE TABLE orders (
+    id INT PRIMARY KEY,
+    customer INT,
+    FOREIGN KEY (customer) REFERENCES customers(id) ON DELETE RESTRICT
+);
+CREATE TABLE order_lines (
+    id INT PRIMARY KEY,
+    order_id INT REFERENCES orders(id) ON DELETE CASCADE
+);
+```
+
+默认的 `RESTRICT` 会拒绝删除仍有子行的父行。示例中删除订单会同时删除关联明细。级联删除只支持引用整数 `id`，更新父键不会级联。若下一级限制删除，整条语句失败。删除父表、删除或重命名父键之前，先解除引用。暂不支持自引用、复合外键或在已有表上追加外键。
+
 ### 事务与保存点
 
 ```sql
@@ -53,7 +72,7 @@ ROLLBACK TO before_edit;
 COMMIT;
 ```
 
-BEGIN 读取开始时的快照及自身修改，COMMIT 提交，ROLLBACK 回滚。需要先检查再写入时，可用 `BEGIN ISOLATION LEVEL SERIALIZABLE`；该模式按表复查读取依赖，可能产生保守冲突。
+BEGIN 读取开始时的快照及自身修改，COMMIT 提交，ROLLBACK 回滚。需要先检查再写入时，可用 `BEGIN ISOLATION LEVEL SERIALIZABLE`。持久化后端对能确定范围的单列点查和区间查询复查命中行，包括空结果。读取整表、带 LIMIT 或无法确定范围时，仍可能与同表无关写入发生冲突。
 
 同一连接同时运行一个事务。DDL 和 USE 在事务结束后执行；保存点回滚保留已取得的锁。
 

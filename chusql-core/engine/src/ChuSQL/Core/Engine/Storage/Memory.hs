@@ -1,5 +1,6 @@
 module ChuSQL.Core.Engine.Storage.Memory (MemoryStorage (runMemoryStorage)) where
 
+import ChuSQL.Core.Engine.ForeignKey (cascadeDelete, checkReferences)
 import ChuSQL.Core.Engine.Storage
 import ChuSQL.Core.Model
 import Data.HashSet qualified as HS
@@ -31,7 +32,18 @@ instance MonadStorage MemoryStorage where
     withSchemaGuard _ action = action
 
     -- \| 纯状态写入不受外部结构变更影响
-    withWriteSchemaGuard _ action = action
+    withWriteSchemaGuard dependencies action = MemoryStorage $ \db -> do
+        (result, next) <- runMemoryStorage action db
+        case result of
+            Left err -> Right (Left err, db)
+            Right _ -> do
+                checkReferences next (map fst dependencies)
+                Right (result, next)
+
+    -- | 先构造全部级联结果，再统一检查外键
+    deleteKeys name keys = MemoryStorage $ \db -> do
+        _ <- lookupTable db name
+        Right (Right (), cascadeDelete name keys db)
 
     -- \| 全表扫描
     scan t = MemoryStorage $ \db -> do

@@ -435,12 +435,12 @@ impl Databases {
                 servers.insert(database.clone(), dependency);
                 dependencies.push((database, table.to_owned(), binding));
             }
-            let domain_creation = matches!(request, Request::CreateTable { .. })
-                && !dependencies.is_empty()
-                && dependencies.iter().all(|(database, table, _)| {
-                    database == &selected && table.starts_with("__system_domain_")
-                });
-            if !domain_creation
+            let creation = matches!(&request, Request::CreateTable { columns, .. }
+            if !dependencies.is_empty() && dependencies.iter().all(|(database, table, _)| {
+                database == &selected && (table.starts_with("__system_domain_")
+                    || columns.iter().any(|c| c.references.as_ref().is_some_and(|(parent, _, _)| parent == table)))
+            }));
+            if !creation
                 && !dependencies.iter().any(|(database, table, _)| {
                     database == &selected && Some(table.as_str()) == request.table()
                 })

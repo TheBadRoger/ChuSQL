@@ -39,7 +39,7 @@ accountColumns =
 -- | 账号表的列（约束由账号服务管）
 accountColumnSpec :: String -> String -> Bool -> Bool -> Bool -> Bool -> SchemaColumn
 accountColumnSpec name ty nullable autoIncrement primary unique =
-    SchemaColumn name ty nullable Nothing autoIncrement primary unique Nothing
+    SchemaColumn name ty nullable Nothing autoIncrement primary unique Nothing Nothing
 
 -- | 账号表的结构（排序校验用）
 systemTableInfo :: TableInfo

@@ -361,6 +361,7 @@ toColumn sc =
         , columnUnique = scUnique sc
         , columnPrimaryKey = scPrimaryKey sc
         , columnCheck = scCheck sc
+        , columnReference = scReference sc
         }
     )
 
@@ -376,6 +377,7 @@ toWire (n, c) =
         , scPrimaryKey = columnPrimaryKey c
         , scUnique = columnUnique c
         , scCheck = columnCheck c
+        , scReference = columnReference c
         }
 
 instance MonadStorage IPCStorage where

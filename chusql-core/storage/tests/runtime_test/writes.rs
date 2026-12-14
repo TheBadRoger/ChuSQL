@@ -2,6 +2,61 @@ use super::*;
 
 // 写入、事务、唯一性与持久化前的边界检查。
 
+/// 按事务最终状态检查外键，失败不改写任何文件
+#[test]
+fn foreign_keys_guard_the_entire_group() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let (c, data) = start_server();
+    request_ok(
+        &c,
+        json!({"method":"create_table","table":"p","columns":[
+        {"name":"id","ty":"int","primary_key":true}]}),
+    )?;
+    request_ok(
+        &c,
+        json!({"method":"create_table","table":"c","columns":[
+        {"name":"id","ty":"int"},{"name":"pid","ty":"int","references":["p","id",false]}]}),
+    )?;
+    request_ok(
+        &c,
+        json!({"method":"apply_transaction","ops":[
+            {"op":"upsert","table":"c","rows":[{"id":10,"pid":1}]},
+            {"op":"upsert","table":"p","rows":[{"id":1}]}
+        ]}),
+    )?;
+    let directory = data.path().join("databases/main");
+    let before = persisted_files(&directory)?;
+    for invalid in [
+        json!({"method":"drop_table","table":"p"}),
+        json!({"method":"delete_keys","table":"p","keys":[1]}),
+        json!({"method":"apply_transaction","ops":[
+            {"op":"upsert","table":"p","rows":[{"id":2}]},
+            {"op":"upsert","table":"c","rows":[{"id":11,"pid":3}]}
+        ]}),
+    ] {
+        let rejected = send(&c, &invalid.to_string());
+        assert!(rejected.contains("foreign key"), "{rejected}");
+        assert_eq!(persisted_files(&directory)?, before);
+    }
+    request_ok(
+        &c,
+        json!({"method":"apply_transaction","ops":[
+            {"op":"delete","table":"p","ids":[1]},
+            {"op":"delete","table":"c","ids":[10]}
+        ]}),
+    )?;
+    drop(c);
+    let copy = start_server_in(data.path());
+    for table in ["p", "c"] {
+        let scan = send(&copy, &json!({"method":"scan","table":table}).to_string());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scan)?["rows"],
+            json!([])
+        );
+    }
+    Ok(())
+}
+
 /// 保存文件名和内容以核对拒绝写入时的目录状态
 fn persisted_files(
     directory: &std::path::Path,

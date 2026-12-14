@@ -42,6 +42,7 @@ errorRules =
     , ErrorRule "serialization_failure: domain snapshot changed" CatalogError "serialization_failure"
     , ErrorRule "bound query object changed" CatalogError "serialization_failure"
     , ErrorRule "bound query schema changed" CatalogError "serialization_failure"
+    , ErrorRule "foreign key" CatalogError "query_error"
     , ErrorRule "unknown table" CatalogError "not_found"
     , ErrorRule "unknown domain" CatalogError "not_found"
     , ErrorRule "domain is still used" CatalogError "query_error"

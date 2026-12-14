@@ -1,9 +1,10 @@
-module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writePoint, executeWriteM, validateTableRows) where
+module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writePoint, executeWriteM, validateTableRows, relatedTables, checkReferences) where
 
 import ChuSQL.Core.Engine.Algebra.Eval (evalCondForRowM, evalExprM)
 import ChuSQL.Core.Engine.Algebra.Expr (evalCondForRow, evalExpr, hasSubquery)
 import ChuSQL.Core.Engine.Algebra.Optimize (scanBounds)
 import ChuSQL.Core.Engine.Domain
+import ChuSQL.Core.Engine.ForeignKey (checkReferences, relatedTables)
 import ChuSQL.Core.Engine.Runtime.Dependencies (domainDependencies, queryTables, typeDependencies, validateDependencies)
 import ChuSQL.Core.Engine.Runtime.Query (bindQuery, executeQueryM)
 import ChuSQL.Core.Engine.Runtime.Relation (bindWriteColumns, columnLayout, orderRow, resolveColumnSlot)
@@ -77,7 +78,8 @@ bindWrite db statement = case statement of
             resolved <- prepare catalog statement >>= bindWriteColumns catalog
             let sources = queryTables resolved
             mapM_ (lookupTable catalog) sources
-            let names = sources ++ domainDependencies catalog sources ++ typeDependencies catalog (declaredTypes resolved)
+            let related = relatedTables catalog sources
+                names = related ++ domainDependencies catalog related ++ typeDependencies catalog (declaredTypes resolved)
                 dependencies = [(name, table) | (name, table) <- catalog, name `elem` names]
             action <- bindWriteAction catalog resolved
             Right (BoundWrite catalog dependencies action)
@@ -205,13 +207,14 @@ runStatementUncheckedM _ Delete{} = pure (Left "DELETE requires a bound write pl
 runStatementUncheckedM db (CreateTable name cols) = case validateDomainDefaults db cols of
     Left err -> pure (Left err)
     Right () -> do
-        result <- guardDomainCreation db (map (columnType . snd) cols) (createTable name cols)
+        let parents = [parent | (_, col) <- cols, Just (parent, _, _) <- [columnReference col]]
+        result <- guardCreation db parents (map (columnType . snd) cols) (createTable name cols)
         pure (result >> Right [])
 runStatementUncheckedM db (CreateDomain name definition) = case canonicalDomain db name definition of
     Left err -> pure (Left err)
     Right normalized -> do
         let DomainDefinition column _ = normalized
-        result <- guardDomainCreation db [columnType column] (createTable (domainTableName name) (domainColumns normalized))
+        result <- guardCreation db [] [columnType column] (createTable (domainTableName name) (domainColumns normalized))
         pure (result >> Right [])
 runStatementUncheckedM _ (AlterDomain name action) = do
     result <- alterDomain (domainTableName name) (prepareDomainAlter name action)
@@ -275,13 +278,13 @@ runStatementUncheckedM _ Savepoint{} = pure (Left "SAVEPOINT is executed by the 
 runStatementUncheckedM _ RollbackToSavepoint{} = pure (Left "ROLLBACK TO is executed by the session")
 runStatementUncheckedM _ ReleaseSavepoint{} = pure (Left "RELEASE is executed by the session")
 
--- | 建表时在实际发布点复查领域定义
-guardDomainCreation :: (MonadStorage m) => Database -> [ColumnType] -> m (Either String a) -> m (Either String a)
-guardDomainCreation db types action
+-- | 建表时在实际发布点复查领域与父表身份
+guardCreation :: (MonadStorage m) => Database -> [String] -> [ColumnType] -> m (Either String a) -> m (Either String a)
+guardCreation db parents types action
     | null dependencies = action
     | otherwise = withWriteSchemaGuard dependencies action
   where
-    names = typeDependencies db types
+    names = parents ++ typeDependencies db types
     dependencies = [(name, table) | (name, table) <- db, name `elem` names]
 
 -- | 只有需要读全表才能判断约束时才扫表

@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, RwLock};
 mod accounts;
 mod commit;
 mod databases;
+mod foreign;
 mod maintenance;
 mod migration;
 #[cfg(test)]

@@ -4,6 +4,7 @@ module ChuSQL.Core.Engine.Semantic (check, prepare, prepareRowExpression, prepar
 
 import ChuSQL.Core.Engine.Algebra.Columns (columnLayout, resolveColumnIdentity, resolveColumnSlot)
 import ChuSQL.Core.Engine.Algebra.Expr (bareColumns, colsInExpr, hasAggregate, hasSubquery)
+import ChuSQL.Core.Engine.ForeignKey (checkReferenceTypes, protectReference)
 import ChuSQL.Core.Engine.Runtime.Functions (FunctionSignature (..), builtinFunctions, functionSignature)
 import ChuSQL.Core.Engine.Runtime.Relation (bindSlots)
 import ChuSQL.Core.Engine.Runtime.SQL (resolveSQLFunction, sqlResultType, sqlType)
@@ -541,10 +542,11 @@ checkResolvedWith db outer q = case q of
                     then Left ("CREATE TABLE: duplicate column names in " ++ name)
                     else Right ()
                 checkColumnDefs cols cols
+                checkReferenceTypes db name cols
     DropTable name ->
         if null name
             then Left "DROP TABLE: empty table name"
-            else Right ()
+            else protectReference db name Nothing
     CreateIndex tbl col -> do
         t <- lookupTable db tbl
         case lookup col (tableCols t) of
@@ -559,6 +561,7 @@ checkResolvedWith db outer q = case q of
             else Left ("DROP INDEX: unknown column: " ++ col)
     DropColumn tbl col -> do
         t <- lookupTable db tbl
+        protectReference db tbl (Just col)
         if col `notElem` tableCols' t
             then Left ("DROP COLUMN: unknown column: " ++ col)
             else
@@ -569,12 +572,16 @@ checkResolvedWith db outer q = case q of
         checkChecks remaining remaining
     AddColumn tbl def -> do
         t <- lookupTable db tbl
+        case columnReference (snd def) of
+            Just _ -> Left "foreign key: declare references when creating the table"
+            Nothing -> Right ()
         if fst def `elem` tableCols' t
             then Left ("ADD COLUMN: column already exists: " ++ fst def)
             else Right ()
         checkColumnDefs (tableCols t ++ [def]) [def]
     RenameColumn tbl old new -> do
         t <- lookupTable db tbl
+        protectReference db tbl (Just old)
         if old `notElem` tableCols' t
             then Left ("RENAME COLUMN: unknown column: " ++ old)
             else Right ()
@@ -588,6 +595,7 @@ checkResolvedWith db outer q = case q of
         checkChecks renamed renamed
     AlterColumnType tbl col ty -> do
         t <- lookupTable db tbl
+        protectReference db tbl (Just col)
         c <- requireColumn "ALTER COLUMN" t col
         checkTypeParameters ty
         if columnAutoIncrement c && not (integerType ty)
@@ -595,6 +603,7 @@ checkResolvedWith db outer q = case q of
             else Right ()
         let changed = [(name, if name == col then column{columnType = ty} else column) | (name, column) <- tableCols t]
         checkColumnDefs changed changed
+        checkReferenceTypes db tbl changed
     AlterColumnDefault tbl col def -> do
         t <- lookupTable db tbl
         c <- requireColumn "ALTER COLUMN" t col

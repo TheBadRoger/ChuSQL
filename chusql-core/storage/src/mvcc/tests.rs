@@ -731,3 +731,45 @@ fn serializable_rejects_changed_read_dependency() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// 同表无关写入可提交，空区间的幻行必须拒绝
+#[test]
+fn serializable_tracks_predicates_and_empty_ranges() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mvcc = Mvcc::open(directory.path())?;
+    mvcc.publish(1, vec![(schema(), rows("a", "b"))])?;
+    let (token, _, _) = mvcc.begin_selected(vec![schema()], true, Some(&[]))?;
+    let names = ["items".into()];
+    for (lower, upper) in [(1, 1), (3, 5)] {
+        let range = SnapshotRange {
+            column: "id".into(),
+            lo: Some((json!(lower), true)),
+            hi: Some((json!(upper), true)),
+        };
+        let slice = SnapshotSlice {
+            range: Some(range),
+            limit: None,
+        };
+        mvcc.read(
+            None,
+            &token,
+            &names,
+            &HashMap::new(),
+            Some(&slice),
+            |_, _, _, _| Ok(None),
+        )?;
+    }
+    mvcc.lock(&token, &replace(rows("edited", "b")), &names)?;
+    let mut concurrent = rows("a", "unrelated");
+    mvcc.publish(2, vec![(schema(), concurrent.clone())])?;
+    mvcc.preview(&token, vec![schema()], false)?;
+    concurrent.push(serde_json::from_value(json!({"id":4,"name":"phantom"})).unwrap());
+    mvcc.publish(3, vec![(schema(), concurrent)])?;
+    assert!(
+        mvcc.preview(&token, vec![schema()], false)
+            .unwrap_err()
+            .to_string()
+            .contains("serializable read changed")
+    );
+    Ok(())
+}

@@ -11,7 +11,7 @@ pub struct SnapshotSlice {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotRange {
     pub column: String,
     pub lo: Option<(serde_json::Value, bool)>,
@@ -60,6 +60,9 @@ pub struct SchemaColumn {
     pub unique: bool,
     #[serde(default)]
     pub check: Option<String>,
+    /// 父表、唯一列和删除时是否级联
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<(String, String, bool)>,
 }
 
 impl Default for SchemaColumn {
@@ -74,6 +77,7 @@ impl Default for SchemaColumn {
             primary_key: false,
             unique: false,
             check: None,
+            references: None,
         }
     }
 }

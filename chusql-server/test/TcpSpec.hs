@@ -51,7 +51,7 @@ wireSpec = do
             Driver.decodeResponse (encodeResponse (RespResult result))
                 `shouldBe` Right (Driver.RespResult (DriverResult.QueryResult ["large", "amount", "label"] [[A.Number 9007199254740993, A.Number 9007199254740993.125, A.String "中文"]] 1 True (Just "demo")))
         it "preserves catalog identities and opaque defaults" $ do
-            let column = SchemaColumn "id" "int" False (Just (VInt 1)) False True True Nothing
+            let column = SchemaColumn "id" "int" False (Just (VInt 1)) False True True Nothing Nothing
                 info = TableInfo "demo" [column] 0 ["id"] [] [] (Just (TableIdentity 9007199254740993 2)) (Just 3)
             case Driver.decodeResponse (encodeResponse (RespCatalog [info])) of
                 Right (Driver.RespCatalog [decoded]) -> A.toJSON decoded `shouldBe` A.toJSON info

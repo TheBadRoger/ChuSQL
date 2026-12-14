@@ -531,7 +531,8 @@ commitMvcc :: Session -> Text -> Transaction -> String -> IO (Either SessionErro
 commitMvcc session current transaction token = do
     backend <- currentBackend session
     let modified = changedTables (txBase transaction) (txStaged transaction)
-        names = modified ++ domainDependencies (txBase transaction) modified
+        related = Engine.relatedTables (txBase transaction) modified
+        names = related ++ domainDependencies (txBase transaction) related
         changedOnly = case modified of
             [name] -> isJust (lookup name (txPartial transaction))
             _ -> False
@@ -540,7 +541,7 @@ commitMvcc session current transaction token = do
         Left err -> pure (Left (engineErrorCode err))
         Right (checkpoint, candidate) -> do
             let dependencies = [(name, table) | (name, table) <- txBase transaction, name `elem` names]
-                checked = validateDependencies dependencies candidate >> mapM_ (validateFinal candidate) modified
+                checked = validateDependencies dependencies candidate >> mapM_ (validateFinal candidate) modified >> Engine.checkReferences candidate modified
             case checked of
                 Left err -> pure (Left (SessionError "serialization_failure" (T.pack err)))
                 Right () -> do
@@ -566,7 +567,7 @@ commitLegacy session current transaction = do
                     , not (null (tdDeletes diff) && null (tdWrites diff)) || isJust (tdReplace diff)
                     ]
                 readTables = if txSerializable transaction && not (null modified) then nub (map lastTablePart (concatMap queryTables (txStatements transaction))) else []
-                names = modified ++ readTables ++ domainDependencies base (modified ++ readTables)
+                names = Engine.relatedTables base modified ++ readTables ++ domainDependencies base (modified ++ readTables)
                 dependencies = [(name, table) | (name, table) <- base, name `elem` names]
                 ops = transactionOps diffs
                 checked = do
@@ -575,6 +576,7 @@ commitLegacy session current transaction = do
                     mapM_ (validateRead base live) readTables
                     candidate <- applyTransactionMemory ops live
                     mapM_ (validateFinal candidate) modified
+                    Engine.checkReferences candidate modified
             case checked of
                 Left msg -> pure (Left (SessionError "serialization_failure" (T.pack msg)))
                 Right () -> do
@@ -771,7 +773,8 @@ loadTransaction session statement transaction = case txToken transaction of
         current <- readIORef (ssCurrent session)
         let base = txBase transaction
             sources = map lastTablePart (queryTables statement)
-            wanted = sources ++ domainDependencies base sources
+            related = if queryStatement statement then sources else Engine.relatedTables base sources
+            wanted = related ++ domainDependencies base related
             partial = txPartial transaction
             point = case statement of
                 Update{} -> Engine.writePoint base statement

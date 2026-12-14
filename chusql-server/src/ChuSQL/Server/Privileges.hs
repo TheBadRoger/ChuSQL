@@ -25,6 +25,7 @@ module ChuSQL.Server.Privileges (
 ) where
 
 import ChuSQL.Core.Engine.Syntax.AST
+import ChuSQL.Core.Model (columnReference)
 import ChuSQL.Core.Protocol (Account (..))
 import ChuSQL.Server.Protocol (Grant (..), RoleView (..))
 import ChuSQL.Server.Accounts (Principal, principalIsCatalogManager, principalIsRoot)
@@ -146,7 +147,8 @@ authorize :: Privileges -> Principal -> Text -> Statement -> IO (Either Privileg
 authorize service principal database statement
     | principalIsRoot principal = pure (Right ())
     | otherwise = case statement of
-        CreateTable{} -> authorizeTables service principal database [("database:" <> database, "create")]
+        CreateTable _ cols -> authorizeTables service principal database
+            (("database:" <> database, "create") : [(T.pack parent, "select") | (_, col) <- cols, Just (parent, _, _) <- [columnReference col]])
         DropDatabase name -> owner ("database:" <> T.pack name)
         DropTable name -> owner (T.pack name)
         CreateIndex name _ -> owner (T.pack name)

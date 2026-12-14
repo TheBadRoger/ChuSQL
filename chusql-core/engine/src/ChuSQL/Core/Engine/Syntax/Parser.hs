@@ -8,12 +8,13 @@ import ChuSQL.Core.Engine.Builtin (Builtin (..), builtinName, builtinNames, buil
 import ChuSQL.Core.Engine.Runtime.Types
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Model (Column (..), ColumnType (..), ScalarType (..), Value (..), parseColumnType, parseNumber, plainColumn, scalarTypes, validEnumLabels)
-import Control.Monad (void)
+import Control.Monad (foldM, void, when)
+import Data.Either (partitionEithers)
 import Control.Monad.Combinators.Expr (Operator (..), makeExprParser)
 import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit, isSpace, toLower, toUpper)
 import Data.Functor (($>))
 import Data.List (intercalate, isInfixOf)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, listToMaybe)
 import Data.Scientific (toBoundedInteger)
 import Data.Void (Void)
 import Text.Megaparsec
@@ -462,8 +463,29 @@ createTableStatement = do
     keyword "create"
     keyword "table"
     name <- tableName
-    cols <- between (symbol "(") (symbol ")") (sepBy1 columnDef (symbol ","))
-    return (CreateTable name cols)
+    (keys, cols) <- partitionEithers <$> between (symbol "(") (symbol ")") (sepBy1 entry (symbol ","))
+    CreateTable name <$> foldM attach cols keys
+  where
+    entry = (Left <$> try foreignKey) <|> (Right <$> columnDef)
+    -- | 表级单列外键与列级声明共享表示
+    foreignKey = do
+        keyword "foreign" *> keyword "key"
+        field <- between (symbol "(") (symbol ")") identifier
+        (field,) <$> referenceP
+    -- | 拒绝无效或重复指定的子列
+    attach cols (field, ref) = case lookup field cols of
+        Just col | Nothing <- columnReference col ->
+            pure [(key, if key == field then c{columnReference = Just ref} else c) | (key,c) <- cols]
+        _ -> fail "unknown or duplicate foreign key column"
+
+-- | 外键默认限制删除，只允许同库单列引用
+referenceP :: Parser (String, String, Bool)
+referenceP = do
+    keyword "references"
+    parent <- identifier
+    key <- between (symbol "(") (symbol ")") identifier
+    cascade <- option False (keyword "on" *> keyword "delete" *> (True <$ keyword "cascade" <|> False <$ keyword "restrict"))
+    pure (parent, key, cascade)
 
 -- | 读 DROP TABLE
 dropTableStatement :: Parser Statement
@@ -719,8 +741,11 @@ columnDef :: Parser (String, Column)
 columnDef = do
     name <- identifier
     ty <- columnTypeP
-    mods <- many columnConstraint
-    return (name, foldl (\c f -> f c) (plainColumn ty) mods)
+    mods <- many (Left <$> referenceP <|> Right <$> columnConstraint)
+    let (refs, constraints) = partitionEithers mods
+    when (length refs > 1) (fail "duplicate foreign key column")
+    let col = foldl (\c f -> f c) (plainColumn ty) constraints
+    return (name, col{columnReference = listToMaybe refs})
 
 -- | 一条列约束
 columnConstraint :: Parser (Column -> Column)

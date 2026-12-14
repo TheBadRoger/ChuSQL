@@ -397,6 +397,33 @@ spec = do
             runStatement db (Insert "sized" ["d"] [[LitInt 5]])
                 `shouldSatisfy` isLeft
 
+    describe "foreign keys" $ do
+        it "rejects missing or incompatible parent keys and protects dependencies" $ do
+            let setup = ["CREATE TABLE owners (id INT PRIMARY KEY, code TEXT UNIQUE, label TEXT)"]
+                child = "CREATE TABLE pets (id INT PRIMARY KEY, owner TEXT REFERENCES owners(code))"
+            mapM_ (\ddl -> domainSql [] (setup ++ [ddl]) `shouldSatisfy` isLeft)
+                [ "CREATE TABLE pets (owner INT REFERENCES absent(id))"
+                , "CREATE TABLE pets (owner INT REFERENCES owners(code))"
+                , "CREATE TABLE pets (owner TEXT REFERENCES owners(label))"
+                , "CREATE TABLE pets (owner TEXT REFERENCES owners(code) ON DELETE CASCADE)"
+                ]
+            mapM_ (\sql -> domainSql [] (setup ++ [child, sql]) `shouldSatisfy` isLeft)
+                [ "DROP TABLE owners", "ALTER TABLE owners DROP COLUMN code"
+                , "ALTER TABLE owners RENAME COLUMN code TO name"
+                , "INSERT INTO pets (id, owner) VALUES (1, 'missing')"
+                ]
+        it "cascades only through actually removed parents and keeps null references" $ do
+            let setup =
+                    [ "CREATE TABLE p (id INT PRIMARY KEY)"
+                    , "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE)"
+                    , "CREATE TABLE leaf (id INT, cid INT REFERENCES c(id) ON DELETE CASCADE)"
+                    , "INSERT INTO p (id) VALUES (1), (2)"
+                    , "INSERT INTO c (id, pid) VALUES (10, 1), (20, 2)"
+                    , "INSERT INTO leaf (id, cid) VALUES (1, 10), (2, 20), (3, NULL)"
+                    ]
+            fmap snd (domainSql [] (setup ++ ["DELETE FROM p WHERE id = 1", "SELECT id FROM leaf ORDER BY id"]))
+                `shouldBe` Right [[("id", VInt 2)], [("id", VInt 3)]]
+
     describe "ChuSQL.Core.Engine (CONSTRAINTS)" $ do
         -- withTable：先建表，返回新库
         let withTable ddl = either (const testDB) fst (parseStatement ddl >>= runStatement testDB)

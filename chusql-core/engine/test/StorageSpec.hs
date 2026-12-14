@@ -244,6 +244,30 @@ spec = do
                     ipcSql "SELECT amount FROM decimal_wide"
                         `shouldReturn` Right [[("amount", VDecimal 1.23e19)]]
 
+        it "checks foreign keys before WAL and reopens cascaded tables" $ withTestSession $ \srv -> do
+            withServerEnv srv $ do
+                mapM_ (\sql -> ipcSql sql `shouldReturn` Right [])
+                    [ "CREATE TABLE p (id INT PRIMARY KEY)"
+                    , "CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE)"
+                    , "CREATE TABLE leaf (id INT PRIMARY KEY, cid INT REFERENCES c(id) ON DELETE RESTRICT)"
+                    , "INSERT INTO p (id) VALUES (1), (2)"
+                    , "INSERT INTO c (id, pid) VALUES (10, 1), (20, 2), (30, NULL)"
+                    , "INSERT INTO leaf (id, cid) VALUES (100, 10)"
+                    ]
+                mapM_ (ipcSql >=> (`shouldSatisfy` isLeft))
+                    [ "DROP TABLE p", "UPDATE p SET id = 3 WHERE id = 1", "DELETE FROM p WHERE id = 1"
+                    , "INSERT INTO c (id, pid) VALUES (40, 2), (50, 999)", "UPDATE c SET pid = 9 WHERE id = 30"
+                    ]
+                ipcSql "SELECT id FROM c ORDER BY id" `shouldReturn` Right [[("id", VInt n)] | n <- [10,20,30]]
+                ipcSql "DELETE FROM leaf WHERE id = 100" `shouldReturn` Right []
+                ipcSql "DELETE FROM p WHERE id = 1" `shouldReturn` Right []
+            closeConnection
+            openSessionIn (dataDir srv)
+            withServerEnv srv $ do
+                ipcSql "SELECT id FROM p" `shouldReturn` Right [[("id", VInt 2)]]
+                ipcSql "SELECT id FROM c ORDER BY id" `shouldReturn` Right [[("id", VInt n)] | n <- [20,30]]
+                ipcSql "INSERT INTO c (id, pid) VALUES (99, 1)" >>= (`shouldSatisfy` isLeft)
+
         it "keeps enclosing scopes distinct through real storage" $ withTestDatabase $ do
             checkedSql "CREATE TABLE scope_far (id INT)" `shouldReturn` Right []
             checkedSql "CREATE TABLE scope_near (id INT)" `shouldReturn` Right []
