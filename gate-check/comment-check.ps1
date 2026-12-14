@@ -1,16 +1,8 @@
-# 注释规范合规检查：文件级注释 ≤3 行且 ≤90 字，函数级注释 ≤30 字
-# 有问题的文件不静默：问题数大于 0 时退出码为 1
 param([string]$Root = (Split-Path -Parent $PSScriptRoot), [string[]]$Only)
+$ErrorActionPreference = 'Stop'
 
-$codeDirs = @('chusql-core','chusql-server','chusql-cli','chusql-bootstrap','benchmark','scripts','gate-check')
-$files = @()
-foreach ($d in $codeDirs) {
-    $p = Join-Path $Root $d
-    if (Test-Path -LiteralPath $p) {
-        $files += Get-ChildItem -LiteralPath $p -Recurse -File -Include *.hs,*.rs,*.js,*.css,*.html,*.ps1,*.sh |
-            Where-Object { $_.FullName -notmatch '\\\.stack-work\\|\\dist-newstyle\\|\\target\\|\\node_modules\\|\\logs\\|\\tmp\\' }
-    }
-}
+# 检查文件和函数的注释长度，发现问题时退出码为 1。
+$files = @(& "$PSScriptRoot/source-files.ps1" -Root $Root)
 if ($Only) { $files = $files | Where-Object { $n = $_.Name; ($Only | Where-Object { $n -like $_ }).Count -gt 0 } }
 $files = $files | Sort-Object FullName
 

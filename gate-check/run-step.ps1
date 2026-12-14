@@ -12,36 +12,28 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $codes = @()
 
 # 跑一个步骤：切目录、输出原样透传、记录退出码
-function Invoke-Step([string]$Label, [string]$Dir, [string[]]$Argv, [string[]]$RefreshPackages = @()) {
+function Invoke-Step([string]$Label, [string]$Dir, [string[]]$Argv) {
     Write-Host "=== $Label ==="
     $code = 1
-    Push-Location -LiteralPath $Dir
     try {
-        $exe = $Argv[0]
-        $rest = @($Argv | Select-Object -Skip 1)
-        $ready = $true
-        if ($RefreshPackages.Count -gt 0) {
-            & stack build @RefreshPackages --fast --force-dirty
-            $code = [int]$global:LASTEXITCODE
-            $ready = $code -eq 0
-        }
-        if ($ready) {
+        Push-Location -LiteralPath $Dir -ErrorAction Stop
+        try {
+            $exe = $Argv[0]
+            $rest = @($Argv | Select-Object -Skip 1)
             & $exe @rest
-            if ($null -ne $global:LASTEXITCODE) { $code = [int]$global:LASTEXITCODE }
+            $code = $LASTEXITCODE
         }
+        finally { Pop-Location }
     }
     catch {
         Write-Host "--- $Label raised: $_"
-        $code = 1
     }
-    finally { Pop-Location }
     Write-Host "--- $Label exit $code"
     "STEP_EXIT $Label $code"
     $script:codes += $code
 }
 
 $storage = Join-Path $Root 'chusql-core\storage'
-$engine = Join-Path $Root 'chusql-core\engine'
 switch ($Kind) {
     'build' {
         Invoke-Step 'cargo-build' $storage @('cargo', 'build', '--release')
@@ -53,10 +45,11 @@ switch ($Kind) {
         }
     }
     'stack' {
-        Invoke-Step 'engine' $engine @('stack', 'test', 'chusql-core-engine', '--fast')
-        Invoke-Step 'server' (Join-Path $Root 'chusql-server') @('stack', 'test', 'chusql-server', '--fast') @('chusql-core-model', 'chusql-core-engine')
-        Invoke-Step 'cli' (Join-Path $Root 'chusql-cli') @('stack', 'test', 'chusql-cli', '--fast') @('chusql-core-model', 'chusql-core-engine')
-        Invoke-Step 'bootstrap' (Join-Path $Root 'chusql-bootstrap') @('stack', 'test', 'chusql-bootstrap', '--fast') @('chusql-core-model', 'chusql-core-engine')
+        # CLI 的 Stack 项目包含全部本地包，共用一次构建计划。
+        Invoke-Step 'stack-test' (Join-Path $Root 'chusql-cli') @(
+            'stack', 'test', 'chusql-core-engine', 'chusql-server', 'chusql-cli', 'chusql-bootstrap',
+            '--fast', '--jobs', '1', '--keep-going', '--rerun-tests'
+        )
     }
     'comments' {
         $check = Join-Path $PSScriptRoot 'comment-check.ps1'

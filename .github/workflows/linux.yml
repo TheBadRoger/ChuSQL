@@ -92,12 +92,9 @@ jobs:
           key: ${{ runner.os }}-stack-${{ hashFiles('**/stack.yaml', '**/stack.yaml.lock') }}
           restore-keys: ${{ runner.os }}-stack-
 
-      - name: stack build (cabal 里带 -Wall)
+      - name: build local Haskell packages
+        if: inputs.phase == 'build'
         working-directory: chusql-cli
-        run: stack build --fast
-
-      - name: bootstrap build
-        working-directory: chusql-bootstrap
         run: stack build --fast
 
       - name: benchmark4csql build
@@ -109,23 +106,7 @@ jobs:
         shell: pwsh
         run: ./gate-check/run-gate.ps1
 
-      - name: engine tests
+      - name: Haskell tests
         if: inputs.phase != 'build' && inputs.phase != 'gate'
-        working-directory: chusql-core/engine
-        run: stack test --fast
-
-      - name: server tests
-        if: inputs.phase != 'build' && inputs.phase != 'gate'
-        working-directory: chusql-server
-        run: stack test --fast
-
-      - name: cli tests
-        if: inputs.phase != 'build' && inputs.phase != 'gate'
-        working-directory: chusql-cli
-        run: stack test chusql-cli --fast
-
-
-      - name: bootstrap tests
-        if: inputs.phase != 'build' && inputs.phase != 'gate'
-        working-directory: chusql-bootstrap
-        run: stack test chusql-bootstrap --fast
+        shell: pwsh
+        run: ./gate-check/run-step.ps1 -Kind stack

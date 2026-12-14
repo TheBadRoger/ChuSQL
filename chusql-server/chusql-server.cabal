@@ -73,6 +73,11 @@ executable chusql-server
 test-suite chusql-server-test
     type:             exitcode-stdio-1.0
     main-is:          Spec.hs
+    other-modules:    IpcSpec
+                      PrivilegeSpec
+                      ServerFixtures
+                      TcpSpec
+                      TransactionSpec
     hs-source-dirs:   test
     build-depends:    base
                     , aeson

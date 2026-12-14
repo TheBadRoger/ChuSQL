@@ -82,23 +82,26 @@ function Wait-Lanes($Lanes) {
 
 # 清理本地依赖工件：-Clean 只清各项目自己的，-Full 连依赖副本一起清
 function Invoke-Clean {
-    foreach ($dir in @('chusql-core\engine', 'chusql-server', 'chusql-cli', 'chusql-bootstrap')) {
-        $argv = @('clean')
-        if ($Full) { $argv += '--full' }
-        Write-Host "== stack $($argv -join ' ') in $dir" -ForegroundColor DarkGray
-        Push-Location -LiteralPath (Join-Path $Root $dir)
-        try { & stack @argv 2>&1 | ForEach-Object { Write-Host "   $_" -ForegroundColor DarkGray } }
-        finally { Pop-Location }
+    $argv = @('clean')
+    if ($Full) { $argv += '--full' }
+    Push-Location -LiteralPath (Join-Path $Root 'chusql-cli')
+    try {
+        & stack @argv
+        if ($LASTEXITCODE -ne 0) { throw 'stack clean failed' }
     }
+    finally { Pop-Location }
 }
 
 $started = Get-Date
-if ($Clean -or $Full) { Invoke-Clean }
-
-# 先单独建好 Rust 动态库：Haskell 测试要从 target\release 加载它
-$build = Start-Lane 'build'
-Write-Host '== 先建 Rust 动态库' -ForegroundColor DarkGray
-Wait-Lanes @($build)
+$allExit = @()
+if ($laneNames -contains 'stack') {
+    if ($Clean -or $Full) { Invoke-Clean }
+    # Haskell 只能加载本次构建成功的动态库。
+    $build = Start-Lane 'build'
+    Wait-Lanes @($build)
+    $allExit += $build.Exit
+    if ($build.Exit -ne 0) { "STEPS=$($build.Exit)"; 'GATE_EXIT=1'; exit 1 }
+}
 
 Write-Host "== 车道并行：$($laneNames -join ' / ')" -ForegroundColor DarkGray
 $lanes = @()
@@ -106,8 +109,6 @@ foreach ($name in $laneNames) { $lanes += Start-Lane $name }
 Wait-Lanes $lanes
 
 '--- 门禁结果 ---'
-$allExit = @($build.Exit)
-$failed = 0
 foreach ($lane in $lanes) {
     $codes = @()
     $steps = @(Select-String -LiteralPath $lane.Log -Pattern '^STEP_EXIT (\S+) (-?\d+)$' -ErrorAction SilentlyContinue)
@@ -115,14 +116,11 @@ foreach ($lane in $lanes) {
         $codes += "$($m.Matches[0].Groups[1].Value)=$($m.Matches[0].Groups[2].Value)"
     }
     $allExit += $lane.Exit
-    if ($lane.Exit -ne 0) { $failed++ }
     '车道 {0,-9} exit={1,-3} {2}' -f $lane.Name, $lane.Exit, ($codes -join ' ')
-    $tail = @(Get-Content -LiteralPath $lane.Log -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Last 5)
-    foreach ($line in $tail) { "    $line" }
 }
 $elapsed = [int]((Get-Date) - $started).TotalSeconds
 "用时: ${elapsed}s"
 "STEPS=$($allExit -join ',')"
-if ($failed -gt 0 -or $build.Exit -ne 0) { 'GATE_EXIT=1'; exit 1 }
+if (@($allExit | Where-Object { $_ -ne 0 }).Count) { 'GATE_EXIT=1'; exit 1 }
 'GATE_EXIT=0'
 exit 0
