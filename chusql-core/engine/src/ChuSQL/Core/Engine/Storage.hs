@@ -3,6 +3,7 @@ module ChuSQL.Core.Engine.Storage (
     IndexResult (..),
 ) where
 
+import ChuSQL.Core.Engine.Algebra.Budget (chargeRows)
 import ChuSQL.Core.Model (Column, Database, Row, Table (..), Value (..))
 import Data.HashSet qualified as HS
 
@@ -54,6 +55,14 @@ class (Monad m) => MonadStorage m where
     -- \| 按分片并行扫描并按分片序拼接；默认退回顺序扫描
     scanShards :: Int -> String -> Maybe [String] -> m (Either String [Row])
     scanShards _ t = maybe (scan t) (scanColumns t)
+
+    -- | 分片结果合用一次扫描的剩余预算
+    scanShardsWithin :: Int -> Int -> String -> Maybe [String] -> m (Either String [Row])
+    scanShardsWithin budget width table columns = do
+        result <- scanShards width table columns
+        pure $ do
+            rows <- result
+            rows <$ chargeRows "parallel scan" budget rows
 
     -- \| 追加一行
     insert :: String -> Row -> m (Either String ())

@@ -17,6 +17,26 @@ const HEADER_SIZE: usize = 2;
 const SLOT_SIZE: usize = 8;
 const SLOT_DIR_START: usize = HEADER_SIZE;
 
+/// 投影后按行和变长载荷限制快照传输
+pub(crate) fn charge_row(budget: &mut Option<usize>, row: &Row) -> io::Result<()> {
+    let Some(remaining) = budget else {
+        return Ok(());
+    };
+    // 类型解码后仍由执行器按实际的逻辑值计量。
+    let bytes = row.values().fold(32usize, |sum, value| {
+        let extra = match value {
+            serde_json::Value::String(text) => text.chars().count().saturating_mul(32),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => value.to_string().len(),
+            _ => 0,
+        };
+        sum.saturating_add(80).saturating_add(extra)
+    });
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or_else(|| io::Error::other("query_memory_limit: snapshot"))?;
+    Ok(())
+}
+
 /// 未选字段只校验并跳过，不分配值。
 fn decode_row(
     bytes: &[u8],
@@ -671,6 +691,7 @@ impl HeapTable {
         range: Option<&KeyRange<'_>>,
         limit: usize,
         columns: Option<&[String]>,
+        budget: Option<usize>,
     ) -> io::Result<Option<Vec<Row>>> {
         if limit == 0 {
             return Ok(Some(Vec::new()));
@@ -678,7 +699,7 @@ impl HeapTable {
         if let Some(range) = range {
             return self.index_rows(range, Some(limit), columns);
         }
-        let rows = self.scan_pages_with_positions(columns, 0, PageId::MAX, limit)?;
+        let rows = self.scan_pages_with_positions(columns, 0, PageId::MAX, limit, budget)?;
         Ok(Some(rows.into_iter().map(|(_, _, row)| row).collect()))
     }
 
@@ -827,9 +848,10 @@ impl HeapTable {
         columns: Option<&[String]>,
         from: PageId,
         to: PageId,
+        budget: Option<usize>,
     ) -> io::Result<Vec<Row>> {
         Ok(self
-            .scan_pages_with_positions(columns, from, to, usize::MAX)?
+            .scan_pages_with_positions(columns, from, to, usize::MAX, budget)?
             .into_iter()
             .map(|(_, _, r)| r)
             .collect())
@@ -846,7 +868,7 @@ impl HeapTable {
         columns: Option<&[String]>,
     ) -> io::Result<Vec<(PageId, u16, Row)>> {
         let n = self.file.num_pages()?;
-        self.scan_pages_with_positions(columns, 0, n, usize::MAX)
+        self.scan_pages_with_positions(columns, 0, n, usize::MAX, None)
     }
 
     /// 扫描 [from, to) 页区间，带位置与列投影
@@ -856,6 +878,7 @@ impl HeapTable {
         from: PageId,
         to: PageId,
         limit: usize,
+        mut budget: Option<usize>,
     ) -> io::Result<Vec<(PageId, u16, Row)>> {
         let n = self.file.num_pages()?;
         let mut out = Vec::new();
@@ -864,7 +887,9 @@ impl HeapTable {
             self.file.with_page(i, |p| -> io::Result<()> {
                 for slot in 0..HeapPage::slot_count(p) {
                     if let Some(bytes) = HeapPage::tuple_bytes(p, slot) {
-                        out.push((i, slot, decode_row(bytes, columns, hidden)?));
+                        let row = decode_row(bytes, columns, hidden)?;
+                        charge_row(&mut budget, &row)?;
+                        out.push((i, slot, row));
                         if out.len() == limit {
                             break;
                         }

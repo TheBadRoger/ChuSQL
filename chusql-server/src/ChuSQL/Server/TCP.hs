@@ -315,7 +315,7 @@ serveConnection env conn localRoot = do
         void (timeout 100000 drain)
   where
     -- \| 建立当前连接的会话
-    openSession = newSessionWith (srvBackend env) (srvRootName env) (srvSettingsFile env) (void . dropConnectionsOf (srvLive env))
+    openSession = newSessionWith (srvBackend env) (srvRootName env) (srvSettingsFile env) (scQueryMemoryBytes (srvConfig env)) (void . dropConnectionsOf (srvLive env))
     -- \| 分块丢弃超限后的输入，直到对端关闭
     drain = do
         bytes <- recv conn 4096

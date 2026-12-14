@@ -6,9 +6,12 @@ module ChuSQL.Core.Engine.Runtime.Query (
     bindSnapshotQuery,
     querySlice,
     executeQueryM,
+    executeQueryWithBudgetM,
+    defaultQueryMemoryBytes,
 ) where
 
-import ChuSQL.Core.Engine.Algebra.Eval (evalRelOpM)
+import ChuSQL.Core.Engine.Algebra.Budget (defaultQueryMemoryBytes)
+import ChuSQL.Core.Engine.Algebra.Eval (evalRelOpWithBudgetM)
 import ChuSQL.Core.Engine.Algebra.Expr (hasSubquery)
 import ChuSQL.Core.Engine.Algebra.Op (RelOp (..))
 import ChuSQL.Core.Engine.Algebra.Optimize (pushProject, scanBounds)
@@ -129,7 +132,11 @@ bindQueryWith bindPlan catalog statement = do
 
 -- | 执行绑定查询并校验输出类型
 executeQueryM :: (MonadStorage m) => BoundQuery -> m (Either String [Row])
-executeQueryM (BoundQuery catalog guardedTables columns plan _) = do
+executeQueryM = executeQueryWithBudgetM defaultQueryMemoryBytes
+
+-- | 每次执行绑定计划时使用新的查询预算
+executeQueryWithBudgetM :: (MonadStorage m) => Int -> BoundQuery -> m (Either String [Row])
+executeQueryWithBudgetM budget (BoundQuery catalog guardedTables columns plan _) = do
     current <- schema
     case current >>= validateDependencies guardedTables of
         Left err -> pure (Left err)
@@ -137,7 +144,7 @@ executeQueryM (BoundQuery catalog guardedTables columns plan _) = do
             result <-
                 withSchemaGuard
                     guardedTables
-                    (evalRelOpM catalog plan)
+                    (evalRelOpWithBudgetM budget catalog plan)
             pure (result >>= mapM validateRow)
   where
     -- \| 校验完整输出行而不重新解析函数

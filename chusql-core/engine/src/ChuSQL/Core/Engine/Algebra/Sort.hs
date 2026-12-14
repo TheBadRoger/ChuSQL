@@ -1,5 +1,6 @@
-module ChuSQL.Core.Engine.Algebra.Sort (sortRows, sortRowsTopK, sortBoundRows, compareValue) where
+module ChuSQL.Core.Engine.Algebra.Sort (sortRows, sortRowsTopK, sortBoundRows, sortWithin, compareValue) where
 
+import ChuSQL.Core.Engine.Algebra.Budget (charge, chargeRows, defaultQueryMemoryBytes, valueBytes)
 import ChuSQL.Core.Engine.Algebra.Expr (evalExpr)
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Model
@@ -78,15 +79,36 @@ chunksOf n = go
 
 -- | 用绑定槽位取键并稳定排序
 sortBoundRows :: [(Expr, SortDir)] -> Row -> [Row] -> Either String [Row]
-sortBoundRows [] _ rows = Right rows
-sortBoundRows spec outer rows = do
-    decorated <- mapM decorate rows
-    Right (map snd (sortBy compareRows decorated))
+sortBoundRows spec outer = sortWithin defaultQueryMemoryBytes Nothing (Right (spec, outer))
+
+-- | 分批稳定保留前 k 行，全排序逐行校验键空间
+sortWithin :: Int -> Maybe Int -> Either [(String, SortDir)] ([(Expr, SortDir)], Row) -> [Row] -> Either String [Row]
+sortWithin budget limit ordering rows
+    | null directions = Right (take k rows)
+    | otherwise = do
+        free <- chargeRows "sort input" budget rows
+        go free free [] [] 0 rows
   where
-    directions = map snd spec
-    -- \| 每行只计算一次绑定排序键
-    decorate row = do
-        keys <- mapM (\(expression, _) -> evalExpr expression (row ++ outer)) spec
-        Right (map Just keys, row)
-    -- \| 比较排序键并保留同键行序
-    compareRows (left, _) (right, _) = compareKeys directions left right
+    k = maybe maxBound (max 0) limit
+    directions = either (map snd) (map snd . fst) ordering
+    -- | 保留缺列与绑定表达式各自的语义
+    keys row = case ordering of
+        Left spec -> Right (sortKey spec row)
+        Right (spec, outer) -> mapM (\(expression, _) -> Just <$> evalExpr expression (row ++ outer)) spec
+    -- | 同键优先保留较早输入的行
+    compareRows (left, _, _) (right, _, _) = compareKeys directions left right
+    -- | 归并时旧批次始终在新批次之前
+    merge kept batch = take k (sortBy compareRows (kept ++ reverse batch))
+    -- | 即使前缀已满也按输入顺序检查表达式错误
+    go _ _ kept batch _ [] = Right [row | (_, row, _) <- merge kept batch]
+    go capacity free kept batch count (row : rest) = do
+        values <- keys row
+        let bytes = foldl' (\n key -> n + 40 + maybe 0 valueBytes key) 80 values
+        available <- charge "sort keys" free bytes
+        let next = (values, row, bytes) : batch
+        if count + 1 < k
+            then go capacity available kept next (count + 1) rest
+            else do
+                let best = merge kept next
+                    remaining = foldl' (\n (_, _, used) -> n - used) capacity best
+                remaining `seq` go capacity remaining best [] 0 rest

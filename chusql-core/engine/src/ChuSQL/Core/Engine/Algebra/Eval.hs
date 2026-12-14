@@ -1,19 +1,20 @@
 {-# LANGUAGE TupleSections #-}
 
-module ChuSQL.Core.Engine.Algebra.Eval (evalRelOp, evalRelOpM, evalExprM, evalCondForRowM) where
+module ChuSQL.Core.Engine.Algebra.Eval (evalRelOp, evalRelOpM, evalRelOpWithBudgetM, evalExprM, evalCondForRowM) where
 
+import ChuSQL.Core.Engine.Algebra.Budget (charge, chargeRows, defaultQueryMemoryBytes, rowBytes, textBytes, valueBytes)
 import ChuSQL.Core.Engine.Algebra.Cost (tableMetaOf)
 import ChuSQL.Core.Engine.Algebra.Expr (evalCondForRow, evalExpr, hasSubquery, quantifiedCompare, subqueryColumns, subquerySlotsIn)
 import ChuSQL.Core.Engine.Algebra.Op
 import ChuSQL.Core.Engine.Algebra.Planner (translate)
-import ChuSQL.Core.Engine.Algebra.Sort (sortBoundRows, sortRows, sortRowsTopK)
-import ChuSQL.Core.Engine.Builtin (aggregateArg, builtinOfExpr, inValues, invokeBuiltin, unsupportedAggregate)
+import ChuSQL.Core.Engine.Algebra.Sort (sortWithin)
+import ChuSQL.Core.Engine.Builtin (aggregateArg, builtinOfExpr, inValues, invokeBuiltinOn, unsupportedAggregate)
 import ChuSQL.Core.Engine.Runtime.Relation (bindOptimizedRelOp, orderRow)
 import ChuSQL.Core.Engine.Storage (IndexResult (..), MonadStorage (..))
 import ChuSQL.Core.Engine.Storage.Memory (runMemoryStorage)
-import ChuSQL.Core.Engine.Syntax.AST (Expr (..), JoinKind (..), Subquery (..))
+import ChuSQL.Core.Engine.Syntax.AST (Expr (..), JoinKind (..), SortDir, Subquery (..))
 import ChuSQL.Core.Model
-import Control.Monad (filterM, foldM)
+import Control.Monad (filterM)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.State.Strict (StateT, evalStateT, gets, modify')
 import Data.Bifunctor (first)
@@ -23,22 +24,47 @@ import Data.List (nub)
 
 -- 执行：按算子树算出结果行，外层行供相关子查询引用。
 
--- | 单次执行共享已物化结果，不跨查询保留
-type Execution m a = StateT (HM.HashMap String [Row]) m a
+-- 常驻缓存和仍在使用的输入从同一份查询预算扣减。
+data Workspace = Workspace
+    { remainingBytes :: !Int
+    , materialized :: !(HM.HashMap String [Row])
+    }
 
--- | 首次使用时执行，成功结果供后续引用复用
+type Execution m a = StateT Workspace m a
+
+-- | 逐行核对工作区，避免生成完整的超限结果
+checkedRows :: Int -> String -> [Row] -> Either String [Row]
+checkedRows budget stage rows = rows <$ chargeRows stage budget rows
+
+-- | 执行子树时保留父算子仍在使用的行
+withInput :: (Monad m) => [Row] -> Execution m (Either String a) -> Execution m (Either String a)
+withInput rows action = do
+    budget <- gets remainingBytes
+    case chargeRows "operator input" budget rows of
+        Left err -> pure (Left err)
+        Right free -> do
+            modify' (\s -> s{remainingBytes = free})
+            result <- action
+            modify' (\s -> s{remainingBytes = remainingBytes s + (budget - free)})
+            pure result
+
+-- | 首次使用时计入缓存键和结果，命中不重复扣减
 materialize :: (Monad m) => String -> Execution m (Either String [Row]) -> Execution m (Either String [Row])
 materialize key action = do
-    cached <- gets (HM.lookup key)
+    cached <- gets (HM.lookup key . materialized)
     case cached of
         Just rows -> pure (Right rows)
         Nothing -> do
             result <- action
-            case result of
-                Left _ -> pure result
-                Right rows -> do
-                    modify' (HM.insert key rows)
-                    pure result
+            budget <- gets remainingBytes
+            case result >>= (\rows -> do
+                free <- charge "subquery key" budget (64 + textBytes key)
+                rest <- chargeRows "subquery cache" free rows
+                Right (rows, rest)) of
+                Left err -> pure (Left err)
+                Right (rows, rest) -> do
+                    modify' (Workspace rest . HM.insert key rows . materialized)
+                    pure (Right rows)
 
 -- | 只保留清单里的列，顺序照清单
 project :: [String] -> Row -> Row
@@ -218,23 +244,17 @@ filterPairsM ::
     [Row] ->
     [Row] ->
     Execution m (Either String [Row])
-filterPairsM db outer kind ncols cond lrows rrows = go lrows [] HM.empty
+filterPairsM db outer kind ncols cond lrows rrows = go 0 lrows [] HM.empty
   where
     refs = subquerySlotsIn cond
     -- \| 逐左行配对，左连接没配上就补 NULL
-    go [] acc _ = pure (Right (reverse acc))
-    go (l : ls) acc cache = do
-        hits <- keep l rrows [] cache
-        case hits of
-            Left e -> pure (Left e)
-            Right (hs, nextCache) -> do
-                let hs' = case (kind, hs) of
-                        (LeftJoin, []) -> [l ++ nullRow]
-                        _ -> hs
-                go ls (reverse hs' ++ acc) nextCache
-    -- \| 拿一行右行去比条件
-    keep _ [] acc cache = pure (Right (reverse acc, cache))
-    keep l (r : rs) acc cache = do
+    go _ [] acc _ = pure (Right (reverse acc))
+    go used (l : ls) acc cache = keep used l ls rrows False acc cache
+    -- | 每个匹配立即计量，避免先构造整张积表
+    keep used l ls [] matched acc cache
+        | kind == LeftJoin && not matched = emit used (l ++ nullRow) (\next row -> go next ls (row : acc) cache)
+        | otherwise = go used ls acc cache
+    keep used l ls (r : rs) matched acc cache = do
         let env = l ++ r ++ outer
         case bindingKey refs env of
             Left err -> pure (Left err)
@@ -243,10 +263,19 @@ filterPairsM db outer kind ncols cond lrows rrows = go lrows [] HM.empty
                     Just expression -> pure (Right expression)
                     Nothing -> substSubqueries db cond env
                 case resolved of
-                    Left e -> pure (Left e)
-                    Right expression -> case evalCondForRow expression env of
-                        Left e -> pure (Left e)
-                        Right matches -> keep l rs (if matches then (l ++ r) : acc else acc) (HM.insert key expression cache)
+                    Left err -> pure (Left err)
+                    Right expression -> do
+                        let cached = HM.insert key expression cache
+                        case evalCondForRow expression env of
+                            Left err -> pure (Left err)
+                            Right False -> keep used l ls rs matched acc cached
+                            Right True -> emit used (l ++ r) (\next row -> keep next l ls rs True (row : acc) cached)
+    -- | 扣除仍被子查询缓存占用的空间
+    emit used row continue = do
+        free <- gets remainingBytes
+        case charge "join result" (free - used) (rowBytes row) of
+            Left err -> pure (Left err)
+            Right rest -> continue (free - rest) row
     nullRow = [(c, VNull) | c <- ncols]
 
 -- | 索引连接：右表是裸 Scan 时逐左行点查
@@ -307,27 +336,27 @@ groupKey :: Row -> [Expr] -> Row -> Either String [Value]
 groupKey outer keys row = mapM (\key -> evalExpr key (row ++ outer)) keys
 
 -- | 按分组键把行分组，保留分组首次出现的顺序
-groupRows :: Row -> [Expr] -> [Row] -> Either String [([Value], [Row])]
-groupRows outer keys rows = go rows (HM.empty, [])
+groupRows :: Int -> Row -> [Expr] -> [Row] -> Either String [([Value], [Row])]
+groupRows _ _ [] rows = Right [([], rows)]
+groupRows budget outer keys rows = go budget rows HM.empty []
   where
-    -- \| 逐行塞进对应分组，并记住分组首次出现的顺序
-    go [] (acc, order) = Right [(k, reverse (HM.lookupDefault [] k acc)) | k <- reverse order]
-    go (r : rs) (acc, order) = do
+    -- | 按首次出现顺序保留键，每行只占一个分组引用
+    go _ [] acc order = Right [(k, reverse (HM.lookupDefault [] k acc)) | k <- reverse order]
+    go free (r : rs) acc order = do
         k <- groupKey outer keys r
-        let order' = if HM.member k acc then order else k : order
-        go rs (HM.insertWith (++) k [r] acc, order')
-
--- | 一组行上求同一个表达式（外层列从 outer 取）
-valuesOf :: Row -> Expr -> [Row] -> Either String [Value]
-valuesOf outer e = mapM (evalExpr e . (++ outer))
+        let known = HM.member k acc
+            bytes = if known then 32 else foldl' (\n v -> n + 24 + valueBytes v) 128 k
+        next <- charge "group by" free bytes
+        go next rs (HM.insertWith (++) k [r] acc) (if known then order else k : order)
 
 -- | 一个聚合算子在一组行上的结果，统一走内置函数权威
 evalAgg :: Row -> Expr -> [Row] -> Either String Value
 evalAgg outer agg rows = case builtinOfExpr agg of
     Nothing -> Left unsupportedAggregate
-    Just builtin -> do
-        vs <- maybe (Right []) (\e -> valuesOf outer e rows) (aggregateArg agg)
-        invokeBuiltin builtin (length rows) vs
+    Just builtin -> invokeBuiltinOn builtin (length rows) evaluate rows
+  where
+    -- | COUNT(*) 无参数，其他聚合逐行取值
+    evaluate row = maybe (Right VNull) (\expr -> evalExpr expr (row ++ outer)) (aggregateArg agg)
 
 -- | 一组的输出行：分组列 + 各聚合值
 oneGroup :: Row -> [String] -> [(String, Expr)] -> ([Value], [Row]) -> Either String Row
@@ -336,11 +365,11 @@ oneGroup outer keys aggs (keyValues, rows) = do
     Right (zip keys keyValues ++ zip (map fst aggs) values)
 
 -- | 分组求值：没有分组列时，即使没有行也要出一行
-evalAggregate :: Row -> [(String, Expr)] -> [(String, Expr)] -> [Row] -> Either String [Row]
-evalAggregate outer keys aggs rows = do
-    groups <- groupRows outer (map snd keys) rows
-    let top = if null keys && null groups then [([], [])] else groups
-    mapM (oneGroup outer (map fst keys) aggs) top
+evalAggregate :: Int -> Row -> [(String, Expr)] -> [(String, Expr)] -> [Row] -> Either String [Row]
+evalAggregate budget outer keys aggs rows = do
+    free <- chargeRows "aggregate input" budget rows
+    groups <- groupRows free outer (map snd keys) rows
+    rowsLimited budget maxBound (fmap Just . oneGroup outer (map fst keys) aggs) groups
 
 -- | 绑定键：子查询引用的外层列在这一行上的取值
 bindingKey :: [Expr] -> Row -> Either String String
@@ -361,17 +390,19 @@ bindingValue column env = case lookup column env of
     Nothing -> Nothing
 
 -- | 每个绑定留第一行当样本，去掉重复绑定
-bindingSamples :: [Expr] -> Row -> [Row] -> Either String [(String, Row)]
-bindingSamples refs outer rows = go rows HM.empty []
+bindingSamples :: Int -> [Expr] -> Row -> [Row] -> Either String (Int, [(String, Row)])
+bindingSamples budget refs outer rows = go budget rows HM.empty []
   where
-    -- \| 逐行按绑定键去重
-    go [] _ acc = Right (reverse acc)
-    go (r : rs) seen acc = do
+    -- | 只为首次出现的绑定保留样本
+    go free [] _ acc = Right (free, reverse acc)
+    go free (r : rs) seen acc = do
         let env = r ++ outer
         k <- bindingKey refs env
         case HM.lookup k seen of
-            Just _ -> go rs seen acc
-            Nothing -> go rs (HM.insert k () seen) ((k, env) : acc)
+            Just _ -> go free rs seen acc
+            Nothing -> do
+                next <- charge "subquery bindings" free (128 + textBytes k)
+                go next rs (HM.insert k () seen) ((k, env) : acc)
 
 -- | 每个绑定只换一次子查询，得到绑定到表达式的表
 bindingsTableM ::
@@ -381,17 +412,24 @@ bindingsTableM ::
     [Expr] ->
     [Row] ->
     Execution m (Either String (HM.HashMap String [Expr]))
-bindingsTableM db outer exprs rows = case bindingSamples refs outer rows of
-    Left err -> pure (Left err)
-    Right samples -> do
-        built <- mapM swap samples
-        pure (fmap HM.fromList (sequence built))
+bindingsTableM db outer exprs rows = withInput rows $ do
+    budget <- gets remainingBytes
+    case bindingSamples budget refs outer rows of
+        Left err -> pure (Left err)
+        Right (free, samples) -> do
+            modify' (\s -> s{remainingBytes = free})
+            result <- build HM.empty samples
+            modify' (\s -> s{remainingBytes = remainingBytes s + (budget - free)})
+            pure result
   where
     refs = nub (concatMap subquerySlotsIn exprs)
-    -- \| 一个绑定样本上把子查询全换成字面量
-    swap (key, env) = do
+    -- | 任一绑定失败后不再物化后续子查询
+    build table [] = pure (Right table)
+    build table ((key, env) : rest) = do
         es <- mapM (\e -> substSubqueries db e env) exprs
-        pure (fmap (key,) (sequence es))
+        case sequence es of
+            Left err -> pure (Left err)
+            Right values -> build (HM.insert key values table) rest
 
 -- | 取这一行绑定换好的表达式；没有这个绑定就是内部错误
 boundExprs :: [Expr] -> Row -> HM.HashMap String [Expr] -> Either String [Expr]
@@ -418,19 +456,22 @@ computeRow outer items row = mapM compute items
     compute (label, expression) = (label,) <$> evalExpr expression env
 
 -- | 校验全部输入，仅保留 LIMIT 所需的过滤或投影行
-rowsLimited :: Int -> (Row -> Either String (Maybe Row)) -> [Row] -> Either String [Row]
-rowsLimited limit transform rows = reverse . snd <$> foldM step (max 0 limit, []) rows
+rowsLimited :: Int -> Int -> (a -> Either String (Maybe Row)) -> [a] -> Either String [Row]
+rowsLimited budget limit transform = go budget (max 0 limit) []
   where
-    -- \| 截断后继续检查错误，避免隐藏后续求值失败
-    step (remaining, kept) row = do
+    -- | 截断后继续检查错误，避免隐藏后续求值失败
+    go _ _ kept [] = Right (reverse kept)
+    go free remaining kept (row : rest) = do
         result <- transform row
-        Right $ case result of
-            Just computed | remaining > 0 -> (remaining - 1, computed : kept)
-            _ -> (remaining, kept)
+        case result of
+            Just computed | remaining > 0 -> do
+                next <- charge "computed rows" free (rowBytes computed)
+                go next (remaining - 1) (computed : kept) rest
+            _ -> go free remaining kept rest
 
 -- | 表达式求值（先把子查询求成字面量）
 evalExprM :: (MonadStorage m) => Database -> Expr -> Row -> m (Either String Value)
-evalExprM db e env = evalStateT (evalExprIn db e env) HM.empty
+evalExprM db e env = evalStateT (evalExprIn db e env) (Workspace defaultQueryMemoryBytes HM.empty)
 
 -- | 在当前执行中求值并共享子查询物化
 evalExprIn :: (MonadStorage m) => Database -> Expr -> Row -> Execution m (Either String Value)
@@ -440,7 +481,7 @@ evalExprIn db e env = do
 
 -- | 条件求值（先把子查询求成字面量）
 evalCondForRowM :: (MonadStorage m) => Database -> Expr -> Row -> m (Either String Bool)
-evalCondForRowM db e env = evalStateT (evalCondIn db e env) HM.empty
+evalCondForRowM db e env = evalStateT (evalCondIn db e env) (Workspace defaultQueryMemoryBytes HM.empty)
 
 -- | 在当前执行中判定条件并共享物化
 evalCondIn :: (MonadStorage m) => Database -> Expr -> Row -> Execution m (Either String Bool)
@@ -567,7 +608,11 @@ runSubqueryRows db sq outer = case translate (subqueryStatement sq) of
 
 -- | 单子求值：Scan/点查/范围查都问存储
 evalRelOpM :: (MonadStorage m) => Database -> RelOp -> m (Either String [Row])
-evalRelOpM db op = evalStateT (evalRelOpIn db [] op) HM.empty
+evalRelOpM = evalRelOpWithBudgetM defaultQueryMemoryBytes
+
+-- | 查询结束或失败时丢弃整个独立工作区
+evalRelOpWithBudgetM :: (MonadStorage m) => Int -> Database -> RelOp -> m (Either String [Row])
+evalRelOpWithBudgetM budget db op = evalStateT (evalRelOpIn db [] op) (Workspace budget HM.empty)
 
 -- | 纯求值（内存存储，子查询走同一条路径）
 evalRelOp :: Database -> RelOp -> Either String [Row]
@@ -577,44 +622,54 @@ evalRelOp db op = do
 
 -- | 带外层行的执行器
 evalRelOpIn :: (MonadStorage m) => Database -> Row -> RelOp -> Execution m (Either String [Row])
-evalRelOpIn _ _ Unit = pure (Right [[]])
-evalRelOpIn db outer (Compute items op) = do
+evalRelOpIn db outer op = do
+    result <- evalNode db outer op
+    free <- gets remainingBytes
+    pure (result >>= checkedRows free "operator result")
+
+-- | 在当前查询的预算内执行一个算子
+evalNode :: (MonadStorage m) => Database -> Row -> RelOp -> Execution m (Either String [Row])
+evalNode _ _ Unit = pure (Right [[]])
+evalNode db outer (Compute items op) = do
     rows <- evalRelOpIn db outer op
     case rows of
         Left e -> pure (Left e)
         Right rs
-            | not (any (hasSubquery . snd) items) -> pure (mapM (computeRow outer items) rs)
+            | not (any (hasSubquery . snd) items) -> do
+                free <- gets remainingBytes
+                pure (rowsLimited free maxBound (fmap Just . computeRow outer items) rs)
             | otherwise -> do
                 table <- bindingsTableM db outer (map snd items) rs
-                pure (table >>= \t -> traverse (computeBound t) rs)
+                free <- gets remainingBytes
+                pure (table >>= \t -> rowsLimited free maxBound (fmap Just . computeBound t) rs)
   where
     refs = nub (concatMap (subquerySlotsIn . snd) items)
     -- \| 用这一行绑定换好的表达式算出一行
     computeBound table r = do
         es <- boundExprs refs (r ++ outer) table
         mapM (\(label, e) -> (,) label <$> evalExpr e (r ++ outer)) (zip (map fst items) es)
-evalRelOpIn db outer (Aggregate keys aggs op) = do
+evalNode db outer (Aggregate keys aggs op) =
+    evalNode db outer (BoundAggregate [(name, Col name) | name <- keys] aggs op)
+evalNode db outer (BoundAggregate keys aggs op) = do
     rows <- evalRelOpIn db outer op
-    pure (rows >>= evalAggregate outer [(name, Col name) | name <- keys] aggs)
-evalRelOpIn db outer (BoundAggregate keys aggs op) = do
-    rows <- evalRelOpIn db outer op
-    pure (rows >>= evalAggregate outer keys aggs)
-evalRelOpIn db _ (Scan mAlias tbl cols) = do
+    free <- gets remainingBytes
+    pure (rows >>= evalAggregate free outer keys aggs)
+evalNode db _ (Scan mAlias tbl cols) = do
     res <- scanTable db tbl cols
     pure (res >>= orderedRows (relOpCols db (Scan mAlias tbl cols)) . prefixRows mAlias)
-evalRelOpIn db outer (Lookup mAlias tbl col k) = do
+evalNode db outer (Lookup mAlias tbl col k) = do
     res <- lift (lookupByColumn tbl col k)
     case res of
         Left e -> pure (Left e)
         Right NoIndex -> scanFiltered db outer mAlias tbl (lookupCondition mAlias col k)
         Right (IndexRows rows) -> pure (orderedRows (relOpCols db (Lookup mAlias tbl col k)) (prefixRows mAlias rows))
-evalRelOpIn db outer (Range mAlias tbl col lo hi) = do
+evalNode db outer (Range mAlias tbl col lo hi) = do
     res <- lift (scanRange tbl col lo hi)
     case res of
         Left e -> pure (Left e)
         Right Nothing -> scanFiltered db outer mAlias tbl (rangeCondition mAlias col lo hi)
         Right (Just rows) -> pure (orderedRows (relOpCols db (Range mAlias tbl col lo hi)) (prefixRows mAlias rows))
-evalRelOpIn db outer (Filter e op) = do
+evalNode db outer (Filter e op) = do
     rows <- evalRelOpIn db outer op
     case rows of
         Left err -> pure (Left err)
@@ -629,74 +684,85 @@ evalRelOpIn db outer (Filter e op) = do
     keepBound table r = do
         e' <- boundExpr refs (r ++ outer) table
         evalCondForRow e' (r ++ outer)
-evalRelOpIn db outer (Project cols op) = do
+evalNode db outer (Project cols op) = do
     rows <- evalRelOpIn db outer op
     pure (fmap (map (project cols)) rows)
-evalRelOpIn db outer (Distinct op) = do
+evalNode db outer (Distinct op) = do
     rows <- evalRelOpIn db outer op
     pure (distinctRows <$> rows)
-evalRelOpIn db outer (Sort spec op) = do
-    rows <- evalRelOpIn db outer op
-    pure (fmap (sortRows spec) rows)
-evalRelOpIn db outer (BoundSort spec op) = do
-    rows <- evalRelOpIn db outer op
-    pure (rows >>= sortBoundRows spec outer)
-evalRelOpIn db outer (Limit n (Compute items op))
+evalNode db outer (Sort spec op) = sorted db outer op Nothing (Left spec)
+evalNode db outer (BoundSort spec op) = sorted db outer op Nothing (Right (spec, outer))
+evalNode db outer (Limit n (BoundSort spec op)) = sorted db outer op (Just n) (Right (spec, outer))
+evalNode db outer (Limit n (Sort spec op)) = sorted db outer op (Just n) (Left spec)
+evalNode db outer (Limit n (Compute items op))
     | not (any (hasSubquery . snd) items) = do
         rows <- evalRelOpIn db outer op
-        pure (rows >>= rowsLimited n (fmap Just . computeRow outer items))
-evalRelOpIn db outer (Limit n (Filter expression op))
+        free <- gets remainingBytes
+        pure (rows >>= rowsLimited free n (fmap Just . computeRow outer items))
+evalNode db outer (Limit n (Filter expression op))
     | not (hasSubquery expression) = do
         rows <- evalRelOpIn db outer op
-        pure (rows >>= rowsLimited n keep)
+        free <- gets remainingBytes
+        pure (rows >>= rowsLimited free n keep)
   where
     -- \| 逐行过滤，不构建截断范围外的匹配清单
     keep row = do
         matched <- evalCondForRow expression (row ++ outer)
         Right (if matched then Just row else Nothing)
-evalRelOpIn db outer (Limit n (Sort spec op)) = do
-    rows <- evalRelOpIn db outer op
-    pure (fmap (sortRowsTopK spec n) rows)
-evalRelOpIn db outer (Limit n op) = do
+evalNode db outer (Limit n op) = do
     rows <- evalRelOpIn db outer op
     pure (fmap (take n) rows)
-evalRelOpIn db outer (Derived mAlias op) = do
+evalNode db outer (Derived mAlias op) = do
     rows <- materialize (show ("derived", op, outer)) (evalRelOpIn db outer op)
     pure (fmap (prefixRows mAlias) rows)
-evalRelOpIn db outer (SemiJoin kind left right l r query) = do
+evalNode db outer (SemiJoin kind left right l r query) = do
     rows <- evalRelOpIn db outer l
     case rows of
         Left err -> pure (Left err)
         Right [] -> pure (Right [])
-        Right leftRows -> do
+        Right leftRows -> withInput leftRows $ do
             -- \| 独立 IN 沿用子查询身份，跨算子复用结果
             let key = case query of
                     Just statement -> show ("subquery", statement, [] :: Row, Nothing :: Maybe Row)
                     Nothing -> show ("derived", r, outer)
             rightRows <- materialize key (evalRelOpIn db outer r)
             pure (rightRows >>= semiRows kind left right outer leftRows)
-evalRelOpIn db outer (Join kind l r c) = do
+evalNode db outer (Join kind l r c) = do
     lres <- evalRelOpIn db outer l
     case lres of
         Left e -> pure (Left e)
-        Right ls -> do
+        Right ls -> withInput ls $ do
             let nested = do
                     rres <- evalRelOpIn db outer r
                     case rres of
                         Left e -> pure (Left e)
-                        Right rs -> joinRowsIn db outer kind (relOpCols db r) c ls rs
+                        Right rs -> withInput rs $ do
+                            result <- joinRowsIn db outer kind (relOpCols db r) c ls rs
+                            free <- gets remainingBytes
+                            pure (result >>= checkedRows free "join result")
             case (r, equiKeys (relOpCols db l) (relOpCols db r) c) of
                 (Scan mAlias t _, Just ks) ->
                     -- | 确认无索引就让全部左行共用一次右表扫描
-                    let probe [] acc = pure (Right (concat (reverse acc)))
-                        probe (row : rest) acc = do
+                    let probe _ [] acc = pure (Right (concat (reverse acc)))
+                        probe used (row : rest) acc = do
                             result <- probeIndexJoin db outer kind mAlias t ks (relOpCols db r) c row
                             case result of
                                 Left err -> pure (Left err)
                                 Right Nothing -> nested
-                                Right (Just rows) -> probe rest (rows : acc)
-                     in probe ls []
+                                Right (Just rows) -> do
+                                    free <- gets remainingBytes
+                                    case chargeRows "index join" (free - used) rows of
+                                        Left err -> pure (Left err)
+                                        Right available -> probe (free - available) rest (rows : acc)
+                     in probe 0 ls []
                 _ -> nested
+
+-- | 在子树完成后按剩余预算建立排序键
+sorted :: (MonadStorage m) => Database -> Row -> RelOp -> Maybe Int -> Either [(String, SortDir)] ([(Expr, SortDir)], Row) -> Execution m (Either String [Row])
+sorted db outer op limit ordering = do
+    rows <- evalRelOpIn db outer op
+    free <- gets remainingBytes
+    pure (rows >>= sortWithin free limit ordering)
 
 -- | 扫描后按条件过滤（点查/范围查退化成扫描时用）
 scanFiltered ::
@@ -720,10 +786,13 @@ parallelRowThreshold = 1000
 -- | 表够大且存储支持并行时按分片扫，否则顺序扫
 scanTable :: (MonadStorage m) => Database -> String -> Maybe [String] -> Execution m (Either String [Row])
 scanTable db tbl cols = do
+    budget <- gets remainingBytes
     width <- lift parallelShards
     if width > 1 && rows >= parallelRowThreshold
-        then lift (scanShards width tbl cols)
-        else lift (maybe (scan tbl) (scanColumns tbl) cols)
+        then lift (scanShardsWithin budget width tbl cols)
+        else do
+            result <- lift (maybe (scan tbl) (scanColumns tbl) cols)
+            pure (result >>= checkedRows budget "scan")
   where
     -- \| 统计里的行数，没有统计算 0
     rows = maybe 0 metaRowCount (tableMetaOf db tbl)

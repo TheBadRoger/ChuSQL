@@ -5,7 +5,7 @@ module Main where
 
 import ChuSQL.Core.Engine
 import ChuSQL.Core.Engine.Algebra.Cost (rangeRows, selectivityOf)
-import ChuSQL.Core.Engine.Algebra.Eval (evalRelOp, evalRelOpM)
+import ChuSQL.Core.Engine.Algebra.Eval (evalRelOp, evalRelOpM, evalRelOpWithBudgetM)
 import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, evalExpr)
 import ChuSQL.Core.Engine.Algebra.JoinOrder (reorderJoins)
 import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), renderPlan)
@@ -4104,6 +4104,52 @@ main = hspec $ do
             threeValuedNot VNull `shouldBe` VNull
             threeValuedNot (VBool True) `shouldBe` VBool False
 
+    describe "query workspace" $ do
+        let source = Scan Nothing "users" (Just ["id"])
+            -- | 在独立的低预算执行环境中运行计划
+            limited bytes plan = do
+                (result, _) <- runMemoryStorage (evalRelOpWithBudgetM bytes testDB plan) testDB
+                result
+            -- | 只接受明确的预算错误
+            exceeded = either ((== "query_memory_limit") . errorCode) (const False)
+
+        it "keeps a stable bounded prefix and still checks discarded sort keys" $ do
+            let full = BoundSort [(ColumnSlot 0 "id", Desc)] source
+                tied = BoundSort [(LitInt 1, Asc)] source
+                failing = BoundSort [(Div (LitInt 1) (Sub (Col "id") (LitInt 3)), Asc)] source
+            limited 650 full `shouldSatisfy` exceeded
+            limited 650 (Limit 1 full) `shouldBe` fmap (take 1) (evalRelOp testDB full)
+            limited 650 (Limit 1 tied) `shouldBe` fmap (take 1) (evalRelOp testDB tied)
+            limited 650 (Limit 1 failing) `shouldBe` Left "division by zero"
+            limited 650 (Limit 0 failing) `shouldBe` Left "division by zero"
+
+        it "charges grouped keys while folding scalar aggregates in input order" $ do
+            let aggregates = [("n", CountAll), ("total", SumOf (Col "id")), ("mean", AvgOf (Col "id"))]
+                grouped = Aggregate ["id"] aggregates source
+            limited 400 (Aggregate [] aggregates source)
+                `shouldBe` Right [[("n", VInt 3), ("total", VInt 6), ("mean", VFloat 2)]]
+            limited 400 grouped `shouldSatisfy` exceeded
+            limited 4096 grouped `shouldBe` evalRelOp testDB grouped
+            invokeBuiltinOn BSum 3 id [Right (VStr "bad"), Right VNull, Left "late argument"]
+                `shouldBe` Left "late argument"
+
+        it "bounds derived rows and join expansion without leaking into the next query" $ do
+            let derived = Derived Nothing source
+                joined = Join InnerJoin (Scan (Just "a") "users" (Just ["id"])) (Scan (Just "b") "users" (Just ["id"])) (LitBool True)
+            limited 400 derived `shouldSatisfy` exceeded
+            limited 1100 joined `shouldSatisfy` exceeded
+            limited 400 source `shouldBe` evalRelOp testDB source
+            limited 8192 derived `shouldBe` evalRelOp testDB derived
+
+        it "shares the byte limit across shards and charges variable length data" $ do
+            probe <- newProbe bigTable 4
+            let ids = Scan Nothing "big" (Just ["id"])
+            runProbeStorage (evalRelOpWithBudgetM 335 bigDB ids) probe
+                `shouldReturn` Left "query_memory_limit: parallel scan"
+            runProbeStorage (evalRelOpWithBudgetM 336 bigDB ids) probe
+                `shouldReturn` evalRelOp bigDB ids
+            limited 336 (Scan Nothing "users" (Just ["name"])) `shouldSatisfy` exceeded
+
     describe "ChuSQL.Core.Engine.Parallel (分片调度与分片选择)" $ do
         it "keeps the submission order of finished jobs" $ do
             pool <- workerPool 4
@@ -4161,6 +4207,10 @@ main = hspec $ do
                 fmap length whole `shouldBe` Right 400
                 shardRows <- runIPCStorage (scanShards 4 "wide" Nothing)
                 shardRows `shouldBe` whole
+                rejected <- runIPCStorage (scanShardsWithin 44799 4 "wide" (Just ["id"]))
+                either errorCode (const "") rejected `shouldBe` "query_memory_limit"
+                fmap (fmap length) (runIPCStorage (scanShardsWithin 44800 4 "wide" (Just ["id"])))
+                    `shouldReturn` Right 400
                 projected <- runIPCStorage (scanShards 4 "wide" (Just ["name"]))
                 fmap (map (map fst)) projected `shouldBe` Right (map (const ["name"]) rows)
                 fmap (concatMap (map snd)) projected

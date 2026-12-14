@@ -94,6 +94,7 @@ data Session = Session
     , ssPrincipal :: IORef (Maybe Principal)
     , ssIdentityStamp :: IORef (Maybe (Integer, Integer))
     , ssSettingsFile :: FilePath
+    , ssQueryMemory :: Int
     , ssQueryPlan :: IORef (Maybe (Statement, QuerySchema, Bound.BoundQuery))
     , ssTransaction :: IORef (Maybe Transaction)
     , ssChanged :: [Text] -> IO ()
@@ -127,11 +128,11 @@ txToken transaction = case txScope transaction of
 
 -- | 使用账号、角色与配置策略创建会话
 newSession :: Backend -> Text -> FilePath -> IO Session
-newSession backend name settingsFile = newSessionWith backend name settingsFile (const (pure ()))
+newSession backend name settingsFile = newSessionWith backend name settingsFile Bound.defaultQueryMemoryBytes (const (pure ()))
 
 -- | 开会话并接上账号变更通知回调
-newSessionWith :: Backend -> Text -> FilePath -> ([Text] -> IO ()) -> IO Session
-newSessionWith backend name settingsFile changed = do
+newSessionWith :: Backend -> Text -> FilePath -> Int -> ([Text] -> IO ()) -> IO Session
+newSessionWith backend name settingsFile budget changed = do
     sessions <- newSessionStore getCurrentTime defaultSessionPolicy
     accountsService <- newAccounts backend sessions name
     privileges <- newPrivileges backend
@@ -142,7 +143,7 @@ newSessionWith backend name settingsFile changed = do
     identityStamp <- newIORef Nothing
     transaction <- newIORef Nothing
     queryPlan <- newIORef Nothing
-    pure (Session backend accountsService privileges current principal identityStamp settingsFile queryPlan transaction changed)
+    pure (Session backend accountsService privileges current principal identityStamp settingsFile budget queryPlan transaction changed)
 
 -- 关闭连接时归还存储事务、版本引用与行锁。
 closeSession :: Session -> IO ()
@@ -415,6 +416,7 @@ runStatementUnlocked session sql parsed = case parsed of
                         Right ()
                             | isJust transaction && transactionData statement -> runInTransaction session statement
                             | beConcurrentTransactions (ssBackend session) && transactionData statement -> runAutocommit session statement
+                            | queryStatement statement -> runMemoryQuery session statement
                             | otherwise -> runObjectStatement session statement sql
     Left _ -> runPlain session sql
 
@@ -712,6 +714,19 @@ runInTransaction session statement = do
                                     writeIORef (ssTransaction session) (Just next)
                                     pure (Right (resultOf result))
 
+-- | 内存后端的普通查询也使用本会话预算
+runMemoryQuery :: Session -> Statement -> IO (Either SessionError QueryResult)
+runMemoryQuery session statement = do
+    current <- readIORef (ssCurrent session)
+    snapshot <- if null (queryTables statement)
+        then pure (Right [])
+        else currentBackend session >>= beSnapshot
+    case snapshot of
+        Left err -> pure (Left (engineErrorCode err))
+        Right db -> do
+            result <- runStaged session (T.unpack current) db statement
+            pure (either (Left . engineErrorCode) (Right . resultOf . snd) result)
+
 -- 复用最近查询的绑定计划，结构变化时重新绑定。
 runStaged :: Session -> String -> Database -> Statement -> IO (Either String (Database, StatementResult))
 runStaged session current db statement = case scopeDdl current statement of
@@ -722,7 +737,7 @@ runStaged session current db statement = case scopeDdl current statement of
             Left err -> pure (Left err)
             Right plan -> do
                 pure $ do
-                    (result, staged) <- runMemoryStorage (Bound.executeQueryM plan) db
+                    (result, staged) <- runMemoryStorage (Bound.executeQueryWithBudgetM (ssQueryMemory session) plan) db
                     rows <- result
                     Right (staged, StatementResult (map fst (Bound.queryTypes plan)) rows)
     Right scoped -> pure $ do
@@ -794,15 +809,16 @@ loadTransaction session statement transaction = case txToken transaction of
                     then pure (Right (transaction, txStaged transaction))
                     else do
                         backend <- currentBackend session
+                        let budget = if queryStatement statement then Just (ssQueryMemory session) else Nothing
                         (result, targeted) <- case writeKey of
-                            Nothing -> (,Nothing) <$> beReadTransaction backend token names readSlice
+                            Nothing -> (,Nothing) <$> beReadTransaction backend budget token names readSlice
                             Just (table, key) -> do
                                 let edge = Just (VInt key, True)
                                     spec = SnapshotSlice (Just (SnapshotRange "id" edge edge)) Nothing
-                                rows <- beReadTransaction backend token names (Just spec)
+                                rows <- beReadTransaction backend Nothing token names (Just spec)
                                 case rows of
                                     Right tables | Just found <- lookup table tables, length (tableRows found) > 1 ->
-                                        (,Nothing) <$> beReadTransaction backend token names Nothing
+                                        (,Nothing) <$> beReadTransaction backend Nothing token names Nothing
                                     _ -> pure (rows, writeKey)
                         pure $ do
                             tables <- first engineErrorCode result

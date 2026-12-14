@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::Catalog;
-use crate::heap::{KeyRange, row_key, scalar_int};
+use crate::heap::{KeyRange, charge_row, row_key, scalar_int};
 use crate::protocol::{Row, SnapshotRange, SnapshotSlice, StorageOp, TableSchemaWire};
 
 // 持久化行版本、快照引用与事务行锁；等待锁时释放状态互斥量。
@@ -266,19 +266,20 @@ fn prune_state(state: &mut State, oldest: u64) {
     state.pruned_through = oldest;
 }
 
+/// 按版本可见性筛选，不提前分配行数组
+fn versions(history: &History, csn: u64) -> impl Iterator<Item = (u64, &Version)> {
+    history.rows.iter().filter_map(move |(&id, chain)| {
+        chain
+            .iter()
+            .rev()
+            .find(|v| v.begin <= csn && v.end.is_none_or(|end| csn < end))
+            .map(|v| (id, v))
+    })
+}
+
 /// 只选出快照可见且按逻辑行序排列的版本
 fn visible(history: &History, csn: u64) -> Vec<(u64, &Version)> {
-    let mut rows: Vec<_> = history
-        .rows
-        .iter()
-        .filter_map(|(id, chain)| {
-            chain
-                .iter()
-                .rev()
-                .find(|v| v.begin <= csn && v.end.is_none_or(|end| csn < end))
-                .map(|v| (*id, v))
-        })
-        .collect();
+    let mut rows: Vec<_> = versions(history, csn).collect();
     rows.sort_by_key(|(id, version)| (version.order, *id));
     rows
 }
@@ -622,6 +623,51 @@ fn project(row: &Row, columns: Option<&[String]>) -> Row {
             .filter_map(|column| row.get(column).map(|value| (column.clone(), value.clone())))
             .collect(),
     }
+}
+
+/// 只为可返回的快照行分配投影和排序空间
+fn snapshot_rows(
+    history: &History,
+    snapshot: u64,
+    range: Option<&KeyRange<'_>>,
+    limit: usize,
+    selected: Option<&[String]>,
+    budget: &mut Option<usize>,
+) -> io::Result<Vec<Row>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let matching =
+        versions(history, snapshot).filter(|(_, v)| range.is_none_or(|r| r.matches(&v.row)));
+    let mut rows = Vec::new();
+    if limit < history.rows.len() {
+        // 版本链按内部编号存放，先保留逻辑顺序最早的引用。
+        let mut prefix = BTreeMap::new();
+        for (id, version) in matching {
+            prefix.insert((version.order, id), &version.row);
+            if prefix.len() > limit {
+                prefix.pop_last();
+            }
+            if budget.is_some_and(|n| prefix.len() > n / 32) {
+                return Err(io::Error::other("query_memory_limit: snapshot"));
+            }
+        }
+        for row in prefix.into_values() {
+            let row = project(row, selected);
+            charge_row(budget, &row)?;
+            rows.push(row);
+        }
+    } else {
+        let mut ordered = Vec::new();
+        for (id, version) in matching {
+            let row = project(&version.row, selected);
+            charge_row(budget, &row)?;
+            ordered.push(((version.order, id), row));
+        }
+        ordered.sort_unstable_by_key(|(key, _)| *key);
+        rows = ordered.into_iter().map(|(_, row)| row).collect();
+    }
+    Ok(rows)
 }
 
 /// 在事务结构上检查边界类型，拒绝无法编码的比较
@@ -1241,6 +1287,7 @@ impl Mvcc {
     /// 从事务原始快照按需读取表，不能读取后来的提交
     pub(crate) fn read(
         &self,
+        mut budget: Option<usize>,
         token: &str,
         names: &[String],
         columns: &HashMap<String, Vec<String>>,
@@ -1290,23 +1337,30 @@ impl Mvcc {
                 drop(state);
                 let rows =
                     if current && let Some(rows) = lookup(name, range.as_ref(), limit, selected)? {
+                        for row in &rows {
+                            charge_row(&mut budget, row)?;
+                        }
                         rows
                     } else {
-                        visible(&history, snapshot)
-                            .into_iter()
-                            .filter(|(_, version)| {
-                                range.as_ref().is_none_or(|r| r.matches(&version.row))
-                            })
-                            .take(limit)
-                            .map(|(_, version)| project(&version.row, selected))
-                            .collect()
+                        snapshot_rows(
+                            &history,
+                            snapshot,
+                            range.as_ref(),
+                            limit,
+                            selected,
+                            &mut budget,
+                        )?
                     };
                 return Ok((vec![schema], vec![(name.clone(), rows)]));
             }
-            let rows = visible(history, tx.snapshot)
-                .into_iter()
-                .map(|(_, version)| project(&version.row, selected))
-                .collect();
+            let rows = snapshot_rows(
+                history,
+                tx.snapshot,
+                None,
+                usize::MAX,
+                selected,
+                &mut budget,
+            )?;
             tables.push((name.clone(), rows));
             schemas.push(schema.clone());
         }
@@ -1717,6 +1771,7 @@ mod tests {
             limit: None,
         };
         let (_, hit) = mvcc.read(
+            None,
             &token,
             &names,
             &columns,
@@ -1728,26 +1783,31 @@ mod tests {
             },
         )?;
         assert_eq!(hit[0].1, [HashMap::from([("name".into(), json!("a"))])]);
-        let (_, miss) = mvcc.read(&token, &names, &columns, Some(&point(3)), |_, _, _, _| {
-            Ok(Some(vec![]))
-        })?;
+        let (_, miss) = mvcc.read(
+            None,
+            &token,
+            &names,
+            &columns,
+            Some(&point(3)),
+            |_, _, _, _| Ok(Some(vec![])),
+        )?;
         assert!(miss[0].1.is_empty());
         let mut next = rows("new", "b");
         next[0].insert("id".into(), json!(3));
         mvcc.publish(2, vec![(schema(), next)])?;
         assert_eq!(
-            mvcc.read(&token, &names, &columns, Some(&point(1)), no_lookup)?
+            mvcc.read(None, &token, &names, &columns, Some(&point(1)), no_lookup)?
                 .1,
             hit
         );
         assert_eq!(
-            mvcc.read(&token, &names, &columns, Some(&point(3)), no_lookup)?
+            mvcc.read(None, &token, &names, &columns, Some(&point(3)), no_lookup)?
                 .1,
             miss
         );
         mvcc.finish(&token)?;
         assert!(
-            mvcc.read(&token, &names, &columns, Some(&point(1)), no_lookup)
+            mvcc.read(None, &token, &names, &columns, Some(&point(1)), no_lookup)
                 .is_err()
         );
         Ok(())
@@ -1789,12 +1849,13 @@ mod tests {
             limit: Some(2),
         };
         let (_, result) = mvcc.read(
+            None,
             &token,
             &names,
             &columns,
             Some(&slice(json!(599))),
             |_, range, limit, selected| {
-                let found = heap.snapshot_rows(range, limit, selected)?;
+                let found = heap.snapshot_rows(range, limit, selected, None)?;
                 assert!(found.is_none());
                 Ok(found)
             },
@@ -1805,6 +1866,7 @@ mod tests {
         );
         assert!(
             mvcc.read(
+                None,
                 &token,
                 &names,
                 &columns,
@@ -1813,6 +1875,45 @@ mod tests {
             )
             .is_err()
         );
+        mvcc.finish(&token)
+    }
+
+    /// 多表共享预算，投影和历史前缀只计返回行
+    #[test]
+    fn snapshot_budget_is_shared_and_resets_after_failure() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mvcc = Mvcc::open(directory.path())?;
+        let mut second = schema();
+        second.table = "other".into();
+        second.object_id = 2;
+        let tables = vec![(schema(), rows("a", "b")), (second.clone(), rows("c", "d"))];
+        mvcc.publish(1, tables)?;
+        let (token, _, _) = mvcc.begin_selected(vec![schema(), second], false, Some(&[]))?;
+        let names = ["items".to_owned(), "other".to_owned()];
+        let columns = HashMap::from([
+            ("items".into(), vec!["id".into()]),
+            ("other".into(), vec!["id".into()]),
+        ]);
+        let err = mvcc
+            .read(Some(447), &token, &names, &columns, None, no_lookup)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "query_memory_limit: snapshot");
+        let (_, result) = mvcc.read(Some(448), &token, &names, &columns, None, no_lookup)?;
+        assert_eq!(result[1].1.len(), 2);
+        mvcc.publish(2, vec![(schema(), rows("new", "values"))])?;
+        let prefix = SnapshotSlice {
+            range: None,
+            limit: Some(1),
+        };
+        let (_, result) = mvcc.read(
+            Some(112),
+            &token,
+            &names[..1],
+            &columns,
+            Some(&prefix),
+            no_lookup,
+        )?;
+        assert_eq!(result[0].1, [HashMap::from([("id".into(), json!(1))])]);
         mvcc.finish(&token)
     }
 
@@ -1826,7 +1927,8 @@ mod tests {
         assert!(initial[0].1.is_empty());
         mvcc.publish(2, vec![(schema(), rows("aa", "bb"))])?;
         let columns = HashMap::from([("items".to_owned(), vec!["name".to_owned()])]);
-        let (_, projected) = mvcc.read(&token, &["items".into()], &columns, None, no_lookup)?;
+        let (_, projected) =
+            mvcc.read(None, &token, &["items".into()], &columns, None, no_lookup)?;
         assert_eq!(
             projected[0].1,
             vec![
@@ -1834,10 +1936,17 @@ mod tests {
                 HashMap::from([("name".into(), json!("b"))])
             ]
         );
-        let (_, complete) =
-            mvcc.read(&token, &["items".into()], &HashMap::new(), None, no_lookup)?;
+        let (_, complete) = mvcc.read(
+            None,
+            &token,
+            &["items".into()],
+            &HashMap::new(),
+            None,
+            no_lookup,
+        )?;
         assert_eq!(complete[0].1, rows("a", "b"));
         let (_, empty) = mvcc.read(
+            None,
             &token,
             &["items".into()],
             &HashMap::from([("items".into(), Vec::new())]),
@@ -1848,6 +1957,7 @@ mod tests {
         assert!(empty[0].1.iter().all(HashMap::is_empty));
         assert!(
             mvcc.read(
+                None,
                 &token,
                 &["missing".into()],
                 &HashMap::new(),
@@ -1858,8 +1968,15 @@ mod tests {
         );
         mvcc.finish(&token)?;
         assert!(
-            mvcc.read(&token, &["items".into()], &HashMap::new(), None, no_lookup)
-                .is_err()
+            mvcc.read(
+                None,
+                &token,
+                &["items".into()],
+                &HashMap::new(),
+                None,
+                no_lookup
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -1906,7 +2023,14 @@ mod tests {
                 .map_err(io::Error::other)?;
         assert_eq!(base.csn, 1);
         assert!(directory.path().join("mvcc.delta").metadata()?.len() > 0);
-        let (_, old) = mvcc.read(&token, &["items".into()], &HashMap::new(), None, no_lookup)?;
+        let (_, old) = mvcc.read(
+            None,
+            &token,
+            &["items".into()],
+            &HashMap::new(),
+            None,
+            no_lookup,
+        )?;
         assert_eq!(old[0].1, rows("a", "b"));
         mvcc.finish(&token)?;
         drop(mvcc);
@@ -2034,7 +2158,14 @@ mod tests {
         assert_eq!(mvcc.commit_ops(&writer)?.len(), 2);
         assert!(mvcc.publish_keyed(2, &schema(), &initial[..1], &replacement[..1])?);
         mvcc.finish(&writer)?;
-        let (_, old) = mvcc.read(&reader, &["items".into()], &HashMap::new(), None, no_lookup)?;
+        let (_, old) = mvcc.read(
+            None,
+            &reader,
+            &["items".into()],
+            &HashMap::new(),
+            None,
+            no_lookup,
+        )?;
         assert_eq!(old[0].1, initial);
         {
             let state = mvcc.state.lock().unwrap();

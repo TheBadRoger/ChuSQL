@@ -11,6 +11,7 @@ module ChuSQL.Server.Config (
     validateServerConfig,
 ) where
 
+import ChuSQL.Core.Engine.Runtime.Query (defaultQueryMemoryBytes)
 import ChuSQL.Server.TOML (readSection)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe, isNothing)
@@ -66,6 +67,7 @@ data ServerConfig = ServerConfig
     , scPort :: Int
     , scMaxMessage :: Int
     , scMaxRows :: Int
+    , scQueryMemoryBytes :: Int
     , scWorkerThreads :: Int
     , scMaxConcurrentQueries :: Int
     , scMaxConnections :: Int
@@ -79,7 +81,7 @@ data ServerConfig = ServerConfig
 
 -- | 默认本机监听、1 MiB 消息、1000 行、无本机免密
 defaultServerConfig :: ServerConfig
-defaultServerConfig = ServerConfig "127.0.0.1" 7777 (1024 * 1024) 1000 8 0 0 0 0 0 Nothing False
+defaultServerConfig = ServerConfig "127.0.0.1" 7777 (1024 * 1024) 1000 defaultQueryMemoryBytes 8 0 0 0 0 0 Nothing False
 
 -- | 校验资源配置，零只在允许关闭限制时有效
 validateServerConfig :: ServerConfig -> Either String ()
@@ -87,6 +89,7 @@ validateServerConfig config = do
     mapM_
         check
         [ ("worker_threads", scWorkerThreads config, 1, 256)
+        , ("query_memory_bytes", scQueryMemoryBytes config, 1, maxBound)
         , ("max_concurrent_queries", scMaxConcurrentQueries config, 0, 1000000)
         , ("max_connections", scMaxConnections config, 0, 1000000)
         , ("connection_idle", scConnectionIdle config, 0, 31536000)
@@ -130,6 +133,7 @@ loadServerConfigAt path = do
         config = do
             localRoot <- boolOf "local_root_login"
             workers <- resourceInt "worker_threads" (scWorkerThreads defaultServerConfig)
+            budget <- resourceInt "query_memory_bytes" defaultQueryMemoryBytes
             concurrent <- resourceInt "max_concurrent_queries" 0
             connections <- resourceInt "max_connections" 0
             idle <- resourceInt "connection_idle" 0
@@ -141,6 +145,7 @@ loadServerConfigAt path = do
                         , scPort = intOf "port" (scPort defaultServerConfig)
                         , scMaxMessage = intOf "max_message" (scMaxMessage defaultServerConfig)
                         , scMaxRows = intOf "max_rows" (scMaxRows defaultServerConfig)
+                        , scQueryMemoryBytes = budget
                         , scWorkerThreads = workers
                         , scMaxConcurrentQueries = concurrent
                         , scMaxConnections = connections

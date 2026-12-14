@@ -33,7 +33,8 @@ data ErrorRule = ErrorRule
 -- | 唯一的错误识别表，顺序即优先级
 errorRules :: [ErrorRule]
 errorRules =
-    [ ErrorRule "deadlock_detected:" StorageError "deadlock_detected"
+    [ ErrorRule "query_memory_limit:" StorageError "query_memory_limit"
+    , ErrorRule "deadlock_detected:" StorageError "deadlock_detected"
     , ErrorRule "lock_timeout:" StorageError "lock_timeout"
     , ErrorRule "serialization_failure:" CatalogError "serialization_failure"
     , ErrorRule "no database selected" NoDatabaseError "no_database"

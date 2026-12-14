@@ -165,6 +165,8 @@ pub enum Request {
         columns: Option<Vec<String>>,
         shard: u32,
         shards: u32,
+        #[serde(default)]
+        byte_limit: Option<usize>,
     },
     Insert {
         table: String,
@@ -231,6 +233,8 @@ pub enum Request {
         columns: HashMap<String, Vec<String>>,
         #[serde(default)]
         slice: Option<SnapshotSlice>,
+        #[serde(default)]
+        byte_limit: Option<usize>,
     },
     MvccLock {
         transaction: String,

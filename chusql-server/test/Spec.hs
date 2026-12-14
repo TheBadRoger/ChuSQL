@@ -40,7 +40,7 @@ import ChuSQL.Server.Privileges (
 import ChuSQL.Server.Protocol (ClientRequest (..), Grant (..), RoleView (..), ServerResponse (..), decodeRequest, encodeResponse)
 import ChuSQL.Server.RateLimit (newRateLimiter)
 import ChuSQL.Server.Security (databaseSecurity, writeSecurity)
-import ChuSQL.Server.Session (QueryResult (..), Session, SessionError (..), authenticateSessionCoded, newSession, runStatementCoded, runStorageCoded)
+import ChuSQL.Server.Session (QueryResult (..), Session, SessionError (..), authenticateSessionCoded, newSession, newSessionWith, runStatementCoded, runStorageCoded)
 import qualified ChuSQL.Server.Settings as Settings
 import ChuSQL.Server.TCP (
     ServerConfig (..),
@@ -573,11 +573,12 @@ tcpSpec = do
             loadServerConfigAt path `shouldThrow` anyIOException
         it "reads resource limits and rejects malformed or out-of-range values" $ do
             path <- tcpConfigPath "server-resources"
-            BS.writeFile path "[server]\nworker_threads=2\nmax_concurrent_queries=2\nmax_connections=32\nconnection_idle=300\ntransaction_idle=60\ntransaction_max=300\n"
+            BS.writeFile path "[server]\nworker_threads=2\nquery_memory_bytes=8192\nmax_concurrent_queries=2\nmax_connections=32\nconnection_idle=300\ntransaction_idle=60\ntransaction_max=300\n"
             config <- loadServerConfigAt path
+            scQueryMemoryBytes config `shouldBe` 8192
             (scWorkerThreads config, scMaxConcurrentQueries config, scMaxConnections config) `shouldBe` (2, 2, 32)
             (scConnectionIdle config, scTransactionIdle config, scTransactionMax config) `shouldBe` (300, 60, 300)
-            forM_ ["worker_threads=0", "worker_threads=257", "max_connections=-1", "transaction_idle=oops", "transaction_max=31536001"] $ \invalid -> do
+            forM_ ["worker_threads=0", "worker_threads=257", "query_memory_bytes=0", "query_memory_bytes=bad", "max_connections=-1", "transaction_idle=oops", "transaction_max=31536001"] $ \invalid -> do
                 BS.writeFile path (BSC.pack ("[server]\n" ++ invalid ++ "\n"))
                 loadServerConfigAt path `shouldThrow` anyIOException
 
@@ -585,6 +586,25 @@ tcpSpec = do
 tcpServerSpec :: Spec
 tcpServerSpec = do
     describe "configurable resource limits" $ do
+        it "reports the query limit without affecting other connections or reconnects" $
+            withTcpServer defaultServerConfig{scQueryMemoryBytes = 950} $ \_ server -> do
+                withConnection server $ \first -> do
+                    _ <- tcpLogin first "admin" "s3cret"
+                    _ <- tcpQuery first "use test"
+                    rejected <- tcpQuery first "select id from users order by id"
+                    asText (at "code" rejected) `shouldBe` "query_memory_limit"
+                    withConnection server $ \other -> do
+                        _ <- tcpLogin other "admin" "s3cret"
+                        _ <- tcpQuery other "use test"
+                        ok <- tcpQuery other "select id from users order by id limit 1"
+                        asInt (at "rowCount" ok) `shouldBe` 1
+                    retry <- tcpQuery first "select id from users"
+                    asInt (at "rowCount" retry) `shouldBe` 5
+                withConnection server $ \fresh -> do
+                    _ <- tcpLogin fresh "admin" "s3cret"
+                    _ <- tcpQuery fresh "use test"
+                    ok <- tcpQuery fresh "select count(*) from users"
+                    asInt (at "rowCount" ok) `shouldBe` 1
         it "closes excess connections and releases their capacity after disconnect" $
             withTcpServer defaultServerConfig{scMaxConnections = 1} $ \env server -> do
                 withConnection server $ \first -> do
@@ -1272,10 +1292,10 @@ objectPrivilegeSpec = describe "stable object privileges" $ do
                 backend
                     { beWithDatabase = \name ->
                         (beWithDatabase backend name)
-                            { beStatement = \sql -> do
-                                when (sql == "SELECT * FROM users") $
-                                    putMVar started () >> takeMVar release
-                                beStatement (beWithDatabase backend name) sql
+                            { beSnapshot = do
+                                putMVar started ()
+                                takeMVar release
+                                beSnapshot (beWithDatabase backend name)
                             }
                     }
         settings <- tempSettingsPath "permission-race"
@@ -1735,6 +1755,7 @@ transactionSpec = describe "server transactions" $ do
                     case secondResult of
                         Just (Right result) -> failureCode result `shouldBe` (if transactional then "serialization_failure" else "")
                         _ -> expectationFailure "second commit did not complete"
+            writeIORef armed False
             when transactional $ void (mustSql second "ROLLBACK")
             sessionAge first 1 `shouldReturn` Just (if transactional then 31 else 32)
 
@@ -2363,8 +2384,8 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         -- | 在读取完成后模拟另一权限管理入口撤销授权
         let tracked current = current
                 { beDatabases = fail "unexpected global catalog enumeration"
-                , beReadTransaction = \token names key -> do
-                    result <- beReadTransaction current token names key
+                , beReadTransaction = \budget token names key -> do
+                    result <- beReadTransaction current budget token names key
                     armed <- readIORef revoke
                     when armed $
                         runPrivilegeCommand service (Root "root") "test" (RevokePrivilegesCommand ["select"] "*" "alice") `shouldReturn` Right ()
@@ -2381,6 +2402,30 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         failureCode result `shouldBe` "forbidden"
         (qrRows <$> mustSql session "SELECT 42") `shouldReturn` [[VInt 42]]
 
+    it "rejects oversized snapshots, permits smaller reads and reopens cleanly" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT)")
+        mustRun (beStatement alpha "INSERT INTO items (id) VALUES (1), (2), (3)")
+        settings <- tempSettingsPath "query-budget"
+        session <- newSessionWith alpha "root" settings 224 (const (pure ()))
+        _ <- mustSql session "USE alpha"
+        failed <- runStatementCoded session "SELECT id FROM items"
+        failureCode failed `shouldBe` "query_memory_limit"
+        failureMessage failed `shouldBe` "query_memory_limit: snapshot"
+        (qrRows <$> mustSql session "SELECT id FROM items LIMIT 2") `shouldReturn` [[VInt 1], [VInt 2]]
+        closeConnection
+        dir <- ipcDataDir
+        opened <- localStorageLink (Just (dir ++ ".toml"))
+        case opened of
+            Left err -> expectationFailure err
+            Right link -> setStorageLink link
+        reopened <- ipcBackend
+        current <- newSession (beWithDatabase reopened "alpha") "root" settings
+        _ <- mustSql current "USE alpha"
+        (qrRows <$> mustSql current "SELECT id FROM items") `shouldReturn` [[VInt 1], [VInt 2], [VInt 3]]
+
     it "releases a cancelled autocommit snapshot before the session is reused" $ withIpcStorage $ do
         base <- ipcBackend
         mustRun (beStatement base "CREATE DATABASE alpha")
@@ -2391,7 +2436,7 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         finished <- newEmptyMVar
         -- | 在已有令牌的读取阶段等待取消
         let tracked backend = backend
-                { beReadTransaction = \token _ _ -> putMVar started token >> takeMVar blocked
+                { beReadTransaction = \_ token _ _ -> putMVar started token >> takeMVar blocked
                 , beWithDatabase = tracked . beWithDatabase backend
                 }
         settings <- tempSettingsPath "read-cancel"
@@ -2401,7 +2446,7 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         token <- takeMVar started
         killThread worker
         timeout 2000000 (takeMVar finished) >>= (`shouldSatisfy` maybe False isLeftResult)
-        fmap void (beReadTransaction alpha token [] Nothing) `shouldReturn` Left "transaction no longer exists"
+        fmap void (beReadTransaction alpha Nothing token [] Nothing) `shouldReturn` Left "transaction no longer exists"
         (qrRows <$> mustSql session "SELECT 42") `shouldReturn` [[VInt 42]]
 
     it "scopes read-only snapshots to nested sources and their domains without staging writes" $ withIpcStorage $ do
@@ -2442,7 +2487,7 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         let typed = ["__system_domain_label", "__system_domain_nested", "products"]
         map snd captured `shouldBe` [typed, sort ("extras" : typed), []]
         forM_ captured $ \(token, _) ->
-            fmap void (beReadTransaction alpha token [] Nothing) `shouldReturn` Left "transaction no longer exists"
+            fmap void (beReadTransaction alpha Nothing token [] Nothing) `shouldReturn` Left "transaction no longer exists"
 
     it "rejects a same-name replacement before finishing a read and releases the failed snapshot" $ withIpcStorage $ do
         base <- ipcBackend
@@ -2468,7 +2513,7 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         failureCode result `shouldBe` "serialization_failure"
         token <- readIORef captured
         token `shouldNotBe` ""
-        fmap void (beReadTransaction alpha token [] Nothing) `shouldReturn` Left "transaction no longer exists"
+        fmap void (beReadTransaction alpha Nothing token [] Nothing) `shouldReturn` Left "transaction no longer exists"
 
     it "retains serializable read dependencies when an explicit transaction starts writing" $ withIpcStorage $ do
         base <- ipcBackend
@@ -2498,8 +2543,8 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         -- | 在存储返回后核对实际行数和列名
         let tracked backend =
                 backend
-                    { beReadTransaction = \token names slice -> do
-                        result <- beReadTransaction backend token names slice
+                    { beReadTransaction = \budget token names slice -> do
+                        result <- beReadTransaction backend budget token names slice
                         let columns = [sort (map fst row) | Right tables <- [result], (_, table) <- tables, row <- tableRows table]
                         modifyIORef' readsSeen (++ [(slice, columns)])
                         pure result
@@ -2542,8 +2587,8 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
             -- | 切库后保留写入观察点
             tracked backend =
                 backend
-                    { beReadTransaction = \token names slice -> do
-                        result <- beReadTransaction backend token names slice
+                    { beReadTransaction = \budget token names slice -> do
+                        result <- beReadTransaction backend budget token names slice
                         mapM_ record result
                         pure result
                     , beStageTransaction = \token ops deps -> do
@@ -2613,8 +2658,8 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         -- | 只记录实际跨边界传回的列
         let tracked backend =
                 backend
-                    { beReadTransaction = \token names slice -> do
-                        result <- beReadTransaction backend token names slice
+                    { beReadTransaction = \budget token names slice -> do
+                        result <- beReadTransaction backend budget token names slice
                         writeIORef readsSeen [sort (map fst row) | Right tables <- [result], (_, table) <- tables, row <- tableRows table]
                         pure result
                     , beWithDatabase = tracked . beWithDatabase backend
@@ -2689,9 +2734,9 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         -- \| 切库后继续记录事务实际读取列
         let tracked backend =
                 backend
-                    { beReadTransaction = \token names slice -> do
+                    { beReadTransaction = \budget token names slice -> do
                         modifyIORef' readRequests (++ [names])
-                        beReadTransaction backend token names slice
+                        beReadTransaction backend budget token names slice
                     , beWithDatabase = tracked . beWithDatabase backend
                     }
         settings <- tempSettingsPath "lazy-snapshot-columns"

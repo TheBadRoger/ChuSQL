@@ -7,6 +7,8 @@ pool_size = 256
 [server]
 worker_threads = 2
 max_concurrent_queries = 2
+# Estimated bytes per SELECT, shared by all scan workers.
+query_memory_bytes = 16777216
 max_connections = 32
 connection_idle = 300
 transaction_idle = 60

@@ -33,6 +33,7 @@ module ChuSQL.Core.Engine.Storage.IPC (
     snapshotDatabase,
 ) where
 
+import ChuSQL.Core.Engine.Algebra.Budget (charge, chargeRows, defaultQueryMemoryBytes)
 import ChuSQL.Core.Engine.Parallel (parallelShardLimit, poolRun, workerPool)
 import ChuSQL.Core.Engine.Storage
 import ChuSQL.Core.Engine.Storage.FFI (closeStorage, openStorage, storageRequest)
@@ -48,6 +49,7 @@ import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as BL
 import Data.Foldable (for_)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.Maybe (fromMaybe)
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -284,8 +286,8 @@ doScanColumns env t cols = ask env "scan" (ReqScanColumns t cols) $ \case
     _ -> Nothing
 
 -- | 发分片 Scan：只取第 shard 片
-doScanShard :: Env -> String -> Maybe [String] -> Int -> Int -> IO (Either String [Row])
-doScanShard env t cols shard shards = ask env "scan_shard" (ReqScanShard t cols shard shards) $ \case
+doScanShard :: Env -> String -> Maybe [String] -> Int -> Int -> Int -> IO (Either String [Row])
+doScanShard env t cols shard shards budget = ask env "scan_shard" (ReqScanShard t cols shard shards budget) $ \case
     RespRows rows -> Just rows
     _ -> Nothing
 
@@ -415,12 +417,26 @@ instance MonadStorage IPCStorage where
     parallelShards = IPCStorage $ \_ -> do max 1 . min parallelShardLimit <$> getNumCapabilities
 
     -- \| 分片并行扫，再按分片序拼接
-    scanShards width t cols
-        | width <= 1 = IPCStorage (\env -> maybe (doScan env t) (doScanColumns env t) cols)
-        | otherwise = IPCStorage $ \env -> do
-            pool <- workerPool width
-            parts <- poolRun pool [doScanShard env t cols shard width | shard <- [0 .. width - 1]]
-            pure (fmap concat (sequence parts))
+    scanShards = scanShardsWithin defaultQueryMemoryBytes
+
+    -- | 工作线程返回行前原子扣减本次扫描的共享预算
+    scanShardsWithin budget width t cols = IPCStorage $ \env -> do
+        free <- newIORef budget
+        let -- | 各分片先独立计量，再一次性扣减
+            collect action = do
+                result <- action
+                case result >>= (\rows -> (,) rows <$> chargeRows "parallel scan" budget rows) of
+                    Left err -> pure (Left err)
+                    Right (rows, rest) -> atomicModifyIORef' free $ \available ->
+                        case charge "parallel scan" available (budget - rest) of
+                            Left err -> (available, Left err)
+                            Right next -> (next, Right rows)
+        if width <= 1
+            then collect (maybe (doScan env t) (doScanColumns env t) cols)
+            else do
+                pool <- workerPool width
+                parts <- poolRun pool [collect (readIORef free >>= doScanShard env t cols shard width) | shard <- [0 .. width - 1]]
+                pure (fmap concat (sequence parts))
 
     -- \| 发 Insert（索引由存储层自己维护）
     insert t r = IPCStorage (\env -> doInsert env t r)

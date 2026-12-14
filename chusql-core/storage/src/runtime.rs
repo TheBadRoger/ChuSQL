@@ -364,6 +364,7 @@ impl Server {
         columns: Option<&[String]>,
         shard: u32,
         shards: u32,
+        byte_limit: Option<usize>,
     ) -> std::io::Result<Vec<Row>> {
         if shards == 0 || shard >= shards {
             return Err(std::io::Error::other("invalid shard range"));
@@ -391,7 +392,7 @@ impl Server {
         let chunk = n.div_ceil(u64::from(shards));
         let from = u64::from(shard).saturating_mul(chunk).min(n);
         let to = u64::from(shard + 1).saturating_mul(chunk).min(n);
-        t.scan_columns_pages(columns, from, to)
+        t.scan_columns_pages(columns, from, to, byte_limit)
     }
 
     /// 表不存在就报错
@@ -2924,6 +2925,7 @@ impl Server {
                 columns,
                 shard,
                 shards,
+                byte_limit,
             } => {
                 log_debug!(
                     request,
@@ -2935,7 +2937,7 @@ impl Server {
 
                 let result = (|| {
                     self.check_columns(&table, columns.as_deref())?;
-                    self.scan_shard(&table, columns.as_deref(), shard, shards)
+                    self.scan_shard(&table, columns.as_deref(), shard, shards, byte_limit)
                 })();
 
                 match result {
@@ -3143,14 +3145,16 @@ impl Server {
                 tables,
                 columns,
                 slice,
+                byte_limit,
             } => match self.mvcc.read(
+                byte_limit,
                 &transaction,
                 &tables,
                 &columns,
                 slice.as_ref(),
                 |name, range, limit, selected| {
                     self.with_existing_table(name, |heap| {
-                        heap.snapshot_rows(range, limit, selected)
+                        heap.snapshot_rows(range, limit, selected, byte_limit)
                     })
                 },
             ) {
@@ -5265,6 +5269,7 @@ mod migration_tests {
         assert_ne!(server.table_path("items"), original);
         assert!(original.exists(), "old snapshot must retain retired files");
         let (_, pinned) = server.mvcc.read(
+            None,
             &token,
             &["items".into()],
             &HashMap::new(),

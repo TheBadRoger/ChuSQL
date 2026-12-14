@@ -106,7 +106,7 @@ data Request
     | ReqAccountDrop T.Text
     | ReqScan String
     | ReqScanColumns String [String]
-    | ReqScanShard String (Maybe [String]) Int Int
+    | ReqScanShard String (Maybe [String]) Int Int Int
     | ReqInsert String Row
     | ReqInsertBatch String [Row]
     | ReqDeleteKeys String [Int]
@@ -127,7 +127,7 @@ data Request
     | ReqMvccBegin Bool
     | ReqMvccBeginLazy Bool (Maybe [String])
     | ReqMvccFinishRead String
-    | ReqMvccRead String [(String, Maybe [String])] (Maybe SnapshotSlice)
+    | ReqMvccRead (Maybe Int) String [(String, Maybe [String])] (Maybe SnapshotSlice)
     | ReqMvccLock String [TxnOp] [String]
     | ReqMvccPreview String [String] Bool
     | ReqMvccCommit String String
@@ -192,13 +192,14 @@ instance ToJSON Request where
     toJSON ReqPing = object ["method" .= ("ping" :: T.Text)]
     toJSON (ReqScan t) = object ["method" .= ("scan" :: T.Text), "table" .= t]
     toJSON (ReqScanColumns t cols) = object ["method" .= ("scan" :: T.Text), "table" .= t, "columns" .= cols]
-    toJSON (ReqScanShard t cols shard shards) =
+    toJSON (ReqScanShard t cols shard shards budget) =
         object
             [ "method" .= ("scan_shard" :: T.Text)
             , "table" .= t
             , "columns" .= cols
             , "shard" .= shard
             , "shards" .= shards
+            , "byte_limit" .= budget
             ]
     toJSON (ReqInsert t r) =
         object
@@ -285,13 +286,14 @@ instance ToJSON Request where
         ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable, "tables" .= ([] :: [String])]
             ++ ["sources" .= names | Just names <- [sources]]
     toJSON (ReqMvccFinishRead token) = object ["method" .= ("mvcc_finish_read" :: T.Text), "transaction" .= token]
-    toJSON (ReqMvccRead token tables slice) = object $
+    toJSON (ReqMvccRead budget token tables slice) = object $
         [ "method" .= ("mvcc_read" :: T.Text)
         , "transaction" .= token
         , "tables" .= map fst tables
         , "columns" .= object [K.fromText (T.pack name) .= columns | (name, Just columns) <- tables]
         ]
             ++ ["slice" .= spec | Just spec <- [slice]]
+            ++ ["byte_limit" .= bytes | Just bytes <- [budget]]
     toJSON (ReqMvccLock token ops dependencies) = object ["method" .= ("mvcc_lock" :: T.Text), "transaction" .= token, "ops" .= ops, "reads" .= dependencies]
     toJSON (ReqMvccPreview token tables changedOnly) = object ["method" .= ("mvcc_preview" :: T.Text), "transaction" .= token, "tables" .= tables, "changed_only" .= changedOnly]
     toJSON (ReqMvccCommit token checkpoint) = object ["method" .= ("mvcc_commit" :: T.Text), "transaction" .= token, "checkpoint" .= checkpoint, "ops" .= ([] :: [TxnOp])]

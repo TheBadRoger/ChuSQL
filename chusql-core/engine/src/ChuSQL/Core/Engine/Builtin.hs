@@ -4,6 +4,7 @@ module ChuSQL.Core.Engine.Builtin (
     resolveBuiltin,
     builtinName,
     invokeBuiltin,
+    invokeBuiltinOn,
     builtinOfExpr,
     builtinNode,
     aggregateArg,
@@ -21,7 +22,6 @@ module ChuSQL.Core.Engine.Builtin (
 import ChuSQL.Core.Engine.Syntax.AST (CompareOp (..), Expr (..))
 import ChuSQL.Core.Model (ColumnType (..), Value (..), compareValue, hasTypeCapability)
 import ChuSQL.Core.Runtime (TypeCapability (..), builtinTypes, validateValue)
-import Control.Monad (foldM)
 import Data.Char (toLower)
 
 -- 内置函数与运算符的唯一权威：名称解析和求值都只在这里实现一次。
@@ -53,23 +53,38 @@ builtinName b = case [n | (n, x) <- builtinNames, x == b] of
 
 -- | 在一组上调用内置函数：给出行数与各行的参数值
 invokeBuiltin :: Builtin -> Int -> [Value] -> Either String Value
-invokeBuiltin BCountAll rows _ = Right (VInt rows)
-invokeBuiltin BCount _ vs = Right (VInt (length (nonNull vs)))
-invokeBuiltin BSum _ vs = case nonNull vs of
-    [] -> Right VNull
-    xs -> foldM addValue (VInt 0) xs
-invokeBuiltin BAvg _ vs = case nonNull vs of
-    [] -> Right VNull
-    xs -> do
-        total <- foldM addValue (VInt 0) xs
-        sumValue <- numberOf total
-        Right (VFloat (sumValue / fromIntegral (length xs)))
-invokeBuiltin BMin _ vs = extremeOf lower (nonNull vs)
-invokeBuiltin BMax _ vs = extremeOf higher (nonNull vs)
+invokeBuiltin builtin rows = invokeBuiltinOn builtin rows Right
 
--- | 去掉 NULL
-nonNull :: [Value] -> [Value]
-nonNull = filter (/= VNull)
+-- | 逐行聚合，保留参数错误优先于累加错误的顺序
+invokeBuiltinOn :: Builtin -> Int -> (a -> Either String Value) -> [a] -> Either String Value
+invokeBuiltinOn BCountAll rows _ _ = Right (VInt rows)
+invokeBuiltinOn builtin _ evaluate rows = go 0 (Right VNull) rows
+  where
+    -- | 只保留非空计数和当前值
+    go count total [] = case builtin of
+        BCount -> Right (VInt count)
+        BAvg | count > 0 -> do
+            value <- total >>= numberOf
+            Right (VFloat (value / fromIntegral count))
+        _ -> total
+    go count total (row : rest) = do
+        value <- evaluate row
+        if value == VNull
+            then go count total rest
+            else do
+                let next = total >>= accumulate value
+                    size = count + 1
+                size `seq` forceNumber next `seq` go size next rest
+    -- | 数值字段立即求值，避免保留整条累加链
+    forceNumber (Right (VInt n)) = n `seq` ()
+    forceNumber (Right (VFloat n)) = n `seq` ()
+    forceNumber _ = ()
+    -- | 各聚合沿用原始输入顺序和数值规则
+    accumulate value previous = case builtin of
+        BCount -> Right VNull
+        BMin -> Right (if previous == VNull then value else lower previous value)
+        BMax -> Right (if previous == VNull then value else higher previous value)
+        _ -> addValue (if previous == VNull then VInt 0 else previous) value
 
 -- | 聚合节点对应的内置函数；其余节点给 Nothing
 builtinOfExpr :: Expr -> Maybe Builtin
@@ -116,11 +131,6 @@ numberOf :: Value -> Either String Double
 numberOf (VInt n) = Right (fromIntegral n)
 numberOf (VFloat d) = Right d
 numberOf _ = Left "type error: expected a number"
-
--- | 一组值里的极值，空组给 NULL
-extremeOf :: (Value -> Value -> Value) -> [Value] -> Either String Value
-extremeOf _ [] = Right VNull
-extremeOf pick (x : xs) = Right (foldl pick x xs)
 
 -- | 取更小的那个
 lower :: Value -> Value -> Value

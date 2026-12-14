@@ -114,9 +114,15 @@ fn projected_shards_preserve_order_and_hidden_columns() {
     assert_eq!(t.scan_columns(Some(&columns)).unwrap(), expected);
     let pages = t.num_pages().unwrap();
     assert!(pages > 1);
-    let mut shards = t.scan_columns_pages(Some(&columns), 0, pages / 2).unwrap();
+    let err = t
+        .scan_columns_pages(Some(&columns), 0, pages, Some(31))
+        .unwrap_err();
+    assert!(err.to_string().starts_with("query_memory_limit:"));
+    let mut shards = t
+        .scan_columns_pages(Some(&columns), 0, pages / 2, None)
+        .unwrap();
     shards.extend(
-        t.scan_columns_pages(Some(&columns), pages / 2, pages + 1)
+        t.scan_columns_pages(Some(&columns), pages / 2, pages + 1, None)
             .unwrap(),
     );
     assert_eq!(shards, expected);
