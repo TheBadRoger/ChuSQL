@@ -306,7 +306,7 @@ impl Server {
         drop(c);
         let columns = [column.to_string()];
         for row in self.with_existing_table(table, |t| t.scan_columns(Some(&columns)))? {
-            check_index_key(&row, column, self.cfg.page_size, self.cfg.btree_order)?;
+            check_index_key(&row, column, &self.cfg)?;
         }
         Ok(())
     }

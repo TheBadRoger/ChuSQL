@@ -165,7 +165,8 @@ impl Server {
                         .map_err(|_| std::io::Error::other("table lock poisoned"))?
                         .remove(table);
                     for path in [self.table_path(table), self.index_path(table, "id")] {
-                        std::fs::File::create(path)?.sync_all()?;
+                        // 账号 WAL 含完整快照，重建时一并清除旧页版本。
+                        crate::page_wal::remove(&path)?;
                     }
                     self.with_table(table, |t| {
                         t.replace_all(records)?;
@@ -754,9 +755,9 @@ impl Server {
                 columns.retain(|indexed| indexed != column);
             }
             for row in rows {
-                HeapTable::encode_row(row, self.cfg.page_size)?;
+                HeapTable::check_row(row, &self.cfg)?;
                 for column in &columns {
-                    check_index_key(row, column, self.cfg.page_size, self.cfg.btree_order)?;
+                    check_index_key(row, column, &self.cfg)?;
                 }
             }
         }

@@ -19,13 +19,23 @@
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `[page] size` | `4096` | 数据页大小（字节） |
+| `[page] overflow` | `true` | 允许新写入的行跨页，整行编码上限为 1 MiB |
 | `[btree] order` | `4` | B+ 树阶数 |
+| `[btree] max_key_bytes` | `1024` | 索引键字节上限，可设为 64 至 1024，实际还受页大小和阶数限制 |
 | `[buffer] pool_size` | `1024` | 缓冲池页数 |
 | `[storage] data_dir` | 平台默认数据目录 | 数据文件保存位置 |
 | `[storage] log_files` | 安装时填写平台日志目录 | 诊断日志目录；WAL 位于数据库目录 |
 | `[log] level` | `info` | 日志级别 |
 
 正常运行时数据目录由 `chusql-server` 访问，离线初始化与修复由 `csql-bootstrap` 访问。安装器写入绝对路径，启动器和安装脚本共用日志目录。
+
+### 旧配置如何启用长行和长键
+
+若文件指定了 `page.size` 或 `btree.order`，省略的 `page.overflow` 默认为 `false`，省略的 `btree.max_key_bytes` 默认为 `128`。此时整行仍须放进一页。较小的页或较高的阶数还会降低键长上限。
+
+1. 停止服务并备份整个数据目录和配置文件。
+2. 在已有的 `[page]` 节加入 `overflow = true`，在 `[btree]` 节加入 `max_key_bytes = 1024`。保留原来的页大小和阶数。
+3. 重启服务，核对启动日志中的两项配置。旧行和旧索引可以直接读取。需要回退旧版本时，恢复升级前的完整备份。
 
 ## Server 配置
 

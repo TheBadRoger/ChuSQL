@@ -215,6 +215,34 @@ fn page_image_tail_and_corruption_are_distinguished() {
     assert_eq!(std::fs::read(&journal).unwrap(), corrupt);
 }
 
+/// 多页镜像只恢复完整批次，不能发布半条长行
+#[test]
+fn torn_page_batch_is_not_partially_replayed() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("batch.db");
+    let journal = dir.path().join("batch.db.page-wal");
+    let mut file = PageFile::with_options(&path, 512, 2)?;
+    for i in 0..2 {
+        let mut p = Page::new(i, 512);
+        p.data.fill(i as u8 + 1);
+        file.write_page(&p)?;
+    }
+    file.append_page()?;
+    let image = std::fs::read(&journal)?;
+    drop(file);
+    for end in [image.len() / 2, image.len() - 1, image.len()] {
+        std::fs::write(&path, [0; 1024])?;
+        std::fs::remove_file(dir.path().join("batch.db.pages"))?;
+        std::fs::write(&journal, &image[..end])?;
+        let mut reopened = PageFile::open(&path, 512)?;
+        for i in 0..2 {
+            let expected = if end == image.len() { i as u8 + 1 } else { 0 };
+            assert_eq!(reopened.read_page(i)?.data, [expected; 512]);
+        }
+    }
+    Ok(())
+}
+
 /// 截断标记阻止旧页重放后复活
 #[test]
 fn truncate_clears_page_versions_and_survives_reopen() {

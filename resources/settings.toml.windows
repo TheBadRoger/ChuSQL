@@ -6,11 +6,15 @@
 # Data page size in bytes: a power of two from 512 to 65536.
 # Keep this value unchanged when opening existing database files.
 size = 4096
+# Allow encoded rows up to 1 MiB to span pages.
+overflow = true
 
 [btree]
 # Maximum children per B+ tree node (at least 3); the node must fit in one page.
 # Keep this value unchanged when opening existing index files.
 order = 4
+# Full encoded key in bytes, also limited by page size and tree order.
+max_key_bytes = 1024
 
 [buffer]
 # Maximum number of cached pages (at least 1); memory grows with page size.

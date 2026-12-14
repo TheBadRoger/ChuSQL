@@ -35,8 +35,8 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// 计算帧校验和以拒绝损坏的完整镜像
-fn checksum(bytes: &[u8]) -> u64 {
+/// 对页镜像或长行的完整字节计算校验和
+pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })
@@ -96,6 +96,22 @@ impl PageWal {
         self.state.pages.get(&page).copied()
     }
 
+    /// 校验已发布的最高页号仍在文件内
+    pub(crate) fn check_extent(&self, count: u64) -> io::Result<()> {
+        if self
+            .state
+            .pages
+            .last_key_value()
+            .is_some_and(|(&id, _)| id >= count)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing checkpointed heap page",
+            ));
+        }
+        Ok(())
+    }
+
     /// 延迟创建日志并同步目录项
     fn handle(&mut self) -> io::Result<&mut File> {
         if self.file.is_none() {
@@ -132,7 +148,7 @@ impl PageWal {
             return Ok(());
         }
         self.failed = true;
-        for (page, bytes) in pages {
+        for (index, (page, bytes)) in pages.iter().enumerate() {
             let sequence = self
                 .state
                 .sequence
@@ -142,7 +158,12 @@ impl PageWal {
                 .lsn
                 .max(self.state.pages.get(page).copied().unwrap_or(0));
             let mut frame = Vec::with_capacity(HEADER + bytes.len());
-            frame.extend_from_slice(b"CPW1");
+            // 最后一帧沿用旧格式，旧日志的每帧仍可独立恢复。
+            frame.extend_from_slice(if index + 1 == pages.len() {
+                b"CPW1"
+            } else {
+                b"CPW+"
+            });
             frame.extend_from_slice(&sequence.to_le_bytes());
             frame.extend_from_slice(&lsn.to_le_bytes());
             frame.extend_from_slice(&page.to_le_bytes());
@@ -210,6 +231,7 @@ impl PageWal {
         }
         let checkpoint = self.state.sequence;
         let mut previous = 0;
+        let mut batch = Vec::new();
         loop {
             let mut header = [0; HEADER];
             match file.read_exact(&mut header) {
@@ -221,8 +243,10 @@ impl PageWal {
             let lsn = u64::from_le_bytes(header[12..20].try_into().expect("fixed header"));
             let page = u64::from_le_bytes(header[20..28].try_into().expect("fixed header"));
             let len = u32::from_le_bytes(header[28..32].try_into().expect("fixed header")) as usize;
-            if &header[..4] != b"CPW1"
+            let more = &header[..4] == b"CPW+";
+            if (!more && &header[..4] != b"CPW1")
                 || sequence <= previous
+                || (!batch.is_empty() && sequence != previous + 1)
                 || (page == RESET && len != 0)
                 || (page != RESET && len != self.state.page_size)
             {
@@ -251,16 +275,23 @@ impl PageWal {
             if sequence <= checkpoint {
                 continue;
             }
-            if page == RESET {
-                data.set_len(0)?;
-                self.state.pages.clear();
-            } else {
-                let offset = page
-                    .checked_mul(self.state.page_size as u64)
-                    .ok_or_else(|| io::Error::other("page offset overflow"))?;
-                data.seek(SeekFrom::Start(offset))?;
-                data.write_all(&bytes)?;
-                self.state.pages.insert(page, lsn);
+            batch.push((page, lsn, bytes));
+            if more {
+                continue;
+            }
+            // 未完成的 prepare 不可能开始覆盖数据页，丢弃其残尾。
+            for (page, lsn, bytes) in batch.drain(..) {
+                if page == RESET {
+                    data.set_len(0)?;
+                    self.state.pages.clear();
+                } else {
+                    let offset = page
+                        .checked_mul(self.state.page_size as u64)
+                        .ok_or_else(|| io::Error::other("page offset overflow"))?;
+                    data.seek(SeekFrom::Start(offset))?;
+                    data.write_all(&bytes)?;
+                    self.state.pages.insert(page, lsn);
+                }
             }
             self.state.sequence = sequence;
         }

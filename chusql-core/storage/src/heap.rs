@@ -11,6 +11,9 @@ use crate::protocol::Row;
 
 // 堆表：行按插入顺序进页，支持全表扫描、按索引取行、行级删除。
 
+mod overflow;
+
+pub const MAX_ROW_BYTES: usize = 1024 * 1024;
 pub(crate) const DUPLICATE_ID: &str = "duplicate value on the id index";
 
 const HEADER_SIZE: usize = 2;
@@ -201,11 +204,20 @@ pub(crate) fn row_key(row: &Row, column: &str) -> Option<Vec<u8>> {
 pub(crate) fn check_index_key(
     row: &Row,
     column: &str,
-    page_size: usize,
-    order: usize,
+    config: &crate::config::Config,
 ) -> io::Result<()> {
     if let Some(key) = row_key(row, column) {
-        DiskBTree::check_key(&key, page_size, order)?;
+        let physical = crate::btree::key_limit(config.page_size, config.btree_order);
+        DiskBTree::check_key(&key, physical.min(config.max_key_bytes))?;
+    } else if column != "id"
+        && row
+            .get(column)
+            .is_some_and(|v| v.is_object() || v.is_array())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported composite index key",
+        ));
     }
     Ok(())
 }
@@ -280,22 +292,38 @@ impl HeapPage {
 
     /// 读槽位里的行字节
     pub fn get_tuple(page: &Page, slot: u16) -> Option<Vec<u8>> {
-        Self::tuple_bytes(page, slot).map(<[u8]>::to_vec)
+        Self::tuple_bytes(page, slot)
+            .ok()
+            .flatten()
+            .map(<[u8]>::to_vec)
     }
 
     /// 借用槽位里的行字节
-    fn tuple_bytes(page: &Page, slot: u16) -> Option<&[u8]> {
+    fn tuple_bytes(page: &Page, slot: u16) -> io::Result<Option<&[u8]>> {
         let n = Self::slot_count(page);
         if slot >= n {
-            return None;
+            return Ok(None);
+        }
+        let start = Self::free_start(page);
+        if start > page.data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid heap slot count",
+            ));
         }
         let slot_off = SLOT_DIR_START + (slot as usize) * SLOT_SIZE;
         let off = read_u32(&page.data, slot_off) as usize;
         let len = read_u32(&page.data, slot_off + 4) as usize;
         if len == 0 {
-            return None;
+            return Ok(None);
         }
-        Some(&page.data[off..off + len])
+        if off < start || off > page.data.len() || len > page.data.len() - off {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid heap slot",
+            ));
+        }
+        Ok(Some(&page.data[off..off + len]))
     }
 
     /// 所有槽位号
@@ -361,15 +389,19 @@ struct NamedIndex {
 pub struct HeapTable {
     hidden_columns: HashSet<String>,
     file: PageFile,
+    overflow: overflow::Overflow,
     indexes: Vec<NamedIndex>,
 }
 
 impl HeapTable {
     /// 打开表（不带索引）
     pub fn open<P: AsRef<Path>>(path: P, page_size: usize, pool_size: usize) -> io::Result<Self> {
+        let mut file = PageFile::with_options(path, page_size, pool_size)?;
+        file.check_heap_extent()?;
         Ok(HeapTable {
             hidden_columns: HashSet::new(),
-            file: PageFile::with_options(path, page_size, pool_size)?,
+            file,
+            overflow: overflow::Overflow::default(),
             indexes: Vec::new(),
         })
     }
@@ -399,11 +431,7 @@ impl HeapTable {
         btree_order: usize,
         pool_size: usize,
     ) -> io::Result<Self> {
-        let mut t = HeapTable {
-            hidden_columns: HashSet::new(),
-            file: PageFile::with_options(path, page_size, pool_size)?,
-            indexes: Vec::new(),
-        };
+        let mut t = Self::open(path, page_size, pool_size)?;
         let mut filled = false;
         for (col, p) in indexes {
             match t.attach_index(col, p, page_size, btree_order, pool_size) {
@@ -471,7 +499,7 @@ impl HeapTable {
             let Some(k) = row_key(&r, column) else {
                 continue;
             };
-            DiskBTree::check_key(&k, page_size, btree_order)?;
+            DiskBTree::check_key(&k, crate::btree::key_limit(page_size, btree_order))?;
             // 行身份索引仍然唯一；其余列允许重复值
             if column == "id" && !seen.insert(k.clone()) {
                 return Err(io::Error::new(
@@ -575,11 +603,23 @@ impl HeapTable {
         Ok(())
     }
 
-    /// 编码并验证一行能放进页
+    /// 写日志前按配置校验行长，重放不受新配置影响
+    pub(crate) fn check_row(row: &Row, config: &crate::config::Config) -> io::Result<()> {
+        let bytes = Self::encode_row(row, config.page_size)?;
+        if !config.overflow && HEADER_SIZE + SLOT_SIZE + bytes.len() > config.page_size {
+            return Err(io::Error::other(format!(
+                "tuple too large: {} bytes",
+                bytes.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// 编码整行并限定溢出链的最大长度
     pub fn encode_row(row: &Row, page_size: usize) -> io::Result<Vec<u8>> {
         let tuple = serde_json::to_vec(row).map_err(io::Error::other)?;
 
-        if HEADER_SIZE + SLOT_SIZE + tuple.len() > page_size {
+        if tuple.len() > MAX_ROW_BYTES || page_size < 64 {
             return Err(io::Error::other(format!(
                 "tuple too large: {} bytes",
                 tuple.len()
@@ -591,11 +631,17 @@ impl HeapTable {
     /// 插入一行，只进堆表、不碰索引
     fn insert_returning_position(&mut self, row: &Row) -> io::Result<(PageId, u16)> {
         let tuple = Self::encode_row(row, self.file.page_size())?;
+        if HEADER_SIZE + SLOT_SIZE + tuple.len() > self.file.page_size() {
+            return Ok((self.overflow.write(&mut self.file, &tuple)?, 0));
+        }
         let n = self.file.num_pages()?;
         if n > 0 {
             let last_id = n - 1;
             let mut slot = None;
             self.file.update_page(last_id, |p| {
+                if overflow::reserved(p) {
+                    return;
+                }
                 HeapPage::compact_page(p);
                 slot = HeapPage::insert_tuple(p, &tuple);
             })?;
@@ -753,28 +799,46 @@ impl HeapTable {
         slot: u16,
         columns: Option<&[String]>,
     ) -> io::Result<Option<Row>> {
+        self.read_record(page_id, slot, columns).map(|(row, _)| row)
+    }
+
+    /// 同时返回删除时需要回收的整条页链
+    fn read_record(
+        &mut self,
+        page_id: PageId,
+        slot: u16,
+        columns: Option<&[String]>,
+    ) -> io::Result<(Option<Row>, Vec<PageId>)> {
         let hidden = &self.hidden_columns;
-        self.file.with_page(page_id, |p| {
-            HeapPage::tuple_bytes(p, slot)
-                .map(|bytes| decode_row(bytes, columns, hidden))
-                .transpose()
-        })?
+        let inline = self.file.with_page(page_id, |p| -> io::Result<_> {
+            if slot == 0 && overflow::is_head(p) {
+                return Ok(None);
+            }
+            Ok(Some(
+                HeapPage::tuple_bytes(p, slot)?
+                    .map(|bytes| decode_row(bytes, columns, hidden))
+                    .transpose()?,
+            ))
+        })??;
+        if let Some(row) = inline {
+            return Ok((row, Vec::new()));
+        }
+        let (bytes, pages) = overflow::read(&mut self.file, page_id)?;
+        Ok((Some(decode_row(&bytes, columns, hidden)?), pages))
     }
 
     /// 按位置删一行并返回它
     pub fn delete_at(&mut self, page_id: PageId, slot: u16) -> io::Result<Option<Row>> {
-        let row = self.read_at(page_id, slot)?;
-        let existed = self.file.update_page(page_id, |p| {
-            let ok = HeapPage::delete_tuple(p, slot);
-            if ok {
-                HeapPage::compact_if_fragmented(p);
-            }
-            ok
-        })?;
-        if !existed {
-            return Ok(None);
-        }
+        let (row, pages) = self.read_record(page_id, slot, None)?;
         if let Some(r) = &row {
+            if pages.is_empty() {
+                self.file.update_page(page_id, |p| {
+                    HeapPage::delete_tuple(p, slot);
+                    HeapPage::compact_if_fragmented(p);
+                })?;
+            } else {
+                self.overflow.release(&mut self.file, &pages)?;
+            }
             let pos = pack_position(page_id, slot);
             for idx in &mut self.indexes {
                 if let Some(k) = row_key(r, &idx.column) {
@@ -876,9 +940,12 @@ impl HeapTable {
         let mut out = Vec::new();
         let hidden = &self.hidden_columns;
         for i in from..to.min(n) {
-            self.file.with_page(i, |p| -> io::Result<()> {
+            let overflow = self.file.with_page(i, |p| -> io::Result<bool> {
+                if overflow::is_head(p) {
+                    return Ok(true);
+                }
                 for slot in 0..HeapPage::slot_count(p) {
-                    if let Some(bytes) = HeapPage::tuple_bytes(p, slot) {
+                    if let Some(bytes) = HeapPage::tuple_bytes(p, slot)? {
                         let row = decode_row(bytes, columns, hidden)?;
                         charge_row(&mut budget, &row)?;
                         out.push((i, slot, row));
@@ -887,8 +954,14 @@ impl HeapTable {
                         }
                     }
                 }
-                Ok(())
+                Ok(false)
             })??;
+            if overflow {
+                let (bytes, _) = overflow::read(&mut self.file, i)?;
+                let row = decode_row(&bytes, columns, hidden)?;
+                charge_row(&mut budget, &row)?;
+                out.push((i, 0, row));
+            }
             if out.len() == limit {
                 break;
             }
@@ -907,6 +980,7 @@ impl HeapTable {
             }
         }
         self.file.truncate()?;
+        self.overflow = overflow::Overflow::default();
         for idx in &mut self.indexes {
             idx.tree.clear()?;
         }

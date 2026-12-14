@@ -94,7 +94,9 @@ pub fn default_data_dir() -> PathBuf {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub page_size: usize,
+    pub overflow: bool,
     pub btree_order: usize,
+    pub max_key_bytes: usize,
     pub pool_size: usize,
     pub data_dir: PathBuf,
     pub log_files: PathBuf,
@@ -106,7 +108,9 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             page_size: DEFAULT_PAGE_SIZE,
+            overflow: true,
             btree_order: DEFAULT_BTREE_ORDER,
+            max_key_bytes: crate::btree::MAX_KEY_BYTES,
             pool_size: DEFAULT_POOL_SIZE,
             data_dir: default_data_dir(),
             log_files: PathBuf::from(DEFAULT_LOG_FILES),
@@ -157,12 +161,14 @@ struct FileBuffer {
 #[serde(deny_unknown_fields)]
 struct FilePage {
     size: Option<usize>,
+    overflow: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileBtree {
     order: Option<usize>,
+    max_key_bytes: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -216,16 +222,22 @@ pub fn resolve(text: Option<&str>, path: Option<PathBuf>) -> Result<Loaded, Stri
 
     let file_origin = Origin::File(path.clone().unwrap_or_else(default_config_path));
 
-    let (page_size, page_origin) = pick(
-        file.page.and_then(|p| p.size),
-        DEFAULT_PAGE_SIZE,
+    let page = file.page.unwrap_or_default();
+    let btree = file.btree.unwrap_or_default();
+    // 旧安装模板显式配置页大小或阶数，缺省时保留原写入上限。
+    let legacy = page.size.is_some() || btree.order.is_some();
+    let (overflow, overflow_origin) = pick(page.overflow, !legacy, &file_origin);
+    let (max_key_bytes, key_origin) = pick(
+        btree.max_key_bytes,
+        if legacy {
+            crate::btree::PREVIOUS_KEY_BYTES
+        } else {
+            crate::btree::MAX_KEY_BYTES
+        },
         &file_origin,
     );
-    let (btree_order, order_origin) = pick(
-        file.btree.and_then(|b| b.order),
-        DEFAULT_BTREE_ORDER,
-        &file_origin,
-    );
+    let (page_size, page_origin) = pick(page.size, DEFAULT_PAGE_SIZE, &file_origin);
+    let (btree_order, order_origin) = pick(btree.order, DEFAULT_BTREE_ORDER, &file_origin);
     let (pool_size, pool_origin) = pick(
         file.buffer.and_then(|b| b.pool_size),
         DEFAULT_POOL_SIZE,
@@ -266,12 +278,20 @@ pub fn resolve(text: Option<&str>, path: Option<PathBuf>) -> Result<Loaded, Stri
         return Err("storage.log_files must not be empty".to_string());
     }
     validate_layout(page_size, btree_order)?;
+    if !(64..=crate::btree::MAX_KEY_BYTES).contains(&max_key_bytes) {
+        return Err(format!(
+            "btree.max_key_bytes must be between 64 and {}",
+            crate::btree::MAX_KEY_BYTES
+        ));
+    }
     if pool_size == 0 {
         return Err("buffer.pool_size must be at least 1".to_string());
     }
     let origins = vec![
         ("page.size", page_size.to_string(), page_origin),
+        ("page.overflow", overflow.to_string(), overflow_origin),
         ("btree.order", btree_order.to_string(), order_origin),
+        ("btree.max_key_bytes", max_key_bytes.to_string(), key_origin),
         ("buffer.pool_size", pool_size.to_string(), pool_origin),
         ("storage.data_dir", data_dir.clone(), dir_origin),
         ("storage.log_files", log_files.clone(), log_files_origin),
@@ -281,7 +301,9 @@ pub fn resolve(text: Option<&str>, path: Option<PathBuf>) -> Result<Loaded, Stri
     Ok(Loaded {
         config: Config {
             page_size,
+            overflow,
             btree_order,
+            max_key_bytes,
             pool_size,
             data_dir: PathBuf::from(data_dir),
             log_files: PathBuf::from(log_files),

@@ -89,6 +89,12 @@ impl PageFile {
         self.journal.page_lsn(id)
     }
 
+    /// 恢复镜像后核对堆文件是否被整页截短
+    pub(crate) fn check_heap_extent(&mut self) -> io::Result<()> {
+        let count = self.num_pages()?;
+        self.journal.check_extent(count)
+    }
+
     /// 页大小
     pub fn page_size(&self) -> usize {
         self.page_size

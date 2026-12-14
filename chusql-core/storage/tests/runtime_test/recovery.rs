@@ -13,19 +13,22 @@ fn checkpoint_failure_requires_recovery_and_preserves_committed_rows()
     )?;
     let pending = data.path().join("databases/main/wal.checkpoint.pending");
     std::fs::create_dir(&pending)?;
+    let row = serde_json::json!({"id":1,"note":"跨页".repeat(2000)});
     let failed = send(
         &c,
-        r#"{"method":"insert","table":"checkpointed","row":{"id":1}}"#,
+        &serde_json::json!({"method":"insert","table":"checkpointed","row":row}).to_string(),
     );
     assert!(failed.contains("error"), "{failed}");
     assert!(send(&c, r#"{"method":"scan","table":"checkpointed"}"#).contains("recovery required"));
     assert!(std::fs::metadata(data.path().join("databases/main/wal.log"))?.len() > 0);
     drop(c);
     std::fs::remove_dir(pending)?;
-    let c = start_server_in(data.path());
-    let rows: serde_json::Value =
-        serde_json::from_str(&send(&c, r#"{"method":"scan","table":"checkpointed"}"#))?;
-    assert_eq!(rows["rows"], serde_json::json!([{"id":1}]));
+    for _ in 0..2 {
+        let c = start_server_in(data.path());
+        let rows: serde_json::Value =
+            serde_json::from_str(&send(&c, r#"{"method":"scan","table":"checkpointed"}"#))?;
+        assert!(rows["rows"] == serde_json::json!([row]));
+    }
     Ok(())
 }
 
@@ -188,6 +191,41 @@ fn committed_group_replays_after_restart() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// 长行批量写到一半时按已提交日志补齐余行
+#[test]
+fn partially_flushed_overflow_batch_reopens_once() -> Result<(), Box<dyn std::error::Error>> {
+    use chusql_core_storage::heap::HeapTable;
+    use chusql_core_storage::protocol::Row;
+    use chusql_core_storage::wal::{Wal, WalOp};
+    use serde_json::json;
+    let (c, data) = start_server();
+    request_ok(
+        &c,
+        json!({"method":"insert","table":"items","row":{"id":1,"secret":"old"}}),
+    )?;
+    drop(c);
+    let dir = data.path().join("databases/main");
+    let rows: Vec<Row> = serde_json::from_value(json!([
+        {"id":2,"secret":"字".repeat(4000)},
+        {"id":3,"secret":"末".repeat(3000)}
+    ]))?;
+    Wal::new(dir.join("wal.log")).append_group(&[WalOp::InsertBatch {
+        table: "items".into(),
+        rows: rows.clone(),
+    }])?;
+    let mut heap = HeapTable::open(dir.join("items.db"), 4096, 1)?;
+    heap.insert_row(&rows[0])?;
+    heap.flush()?;
+    drop(heap);
+    for _ in 0..2 {
+        let c = start_server_in(data.path());
+        let result: serde_json::Value =
+            serde_json::from_str(&send(&c, r#"{"method":"scan","table":"items"}"#))?;
+        assert!(result["rows"] == json!([{"id":1,"secret":"old"},rows[0],rows[1]]));
+    }
+    Ok(())
+}
+
 /// 没有提交标记的记录组在重启时整组丢掉
 #[test]
 fn uncommitted_group_is_discarded_on_restart() -> Result<(), Box<dyn std::error::Error>> {
@@ -201,7 +239,7 @@ fn uncommitted_group_is_discarded_on_restart() -> Result<(), Box<dyn std::error:
 
     let mut lost = std::collections::HashMap::new();
     lost.insert("id".to_string(), serde_json::json!(2));
-    lost.insert("secret".to_string(), serde_json::json!("lost"));
+    lost.insert("secret".to_string(), serde_json::json!("lost".repeat(4096)));
     let wal = Wal::new(data.path().join("databases/main/wal.log"));
     wal.append(&WalOp::InsertBatch {
         table: "items".into(),

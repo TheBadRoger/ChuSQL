@@ -78,7 +78,7 @@ fn invalid_index_keys_leave_heap_and_indexes_unchanged() {
             1,
         )
         .unwrap();
-    let invalid = row(&[("id", json!(2)), ("name", json!("x".repeat(129)))]);
+    let invalid = row(&[("id", json!(2)), ("name", json!("x".repeat(1025)))]);
     assert!(table.insert_row(&invalid).is_err());
     assert_eq!(table.scan().unwrap(), vec![original.clone()]);
     assert!(table.replace_all(&[invalid]).is_err());
@@ -260,16 +260,96 @@ fn large_row_still_fits() {
     assert_eq!(rows[0]["data"], json!(big));
 }
 
-/// 超页的行要报错
+/// 新旧行共存，跨页删除后重开复用空间
 #[test]
-fn row_too_large_errors() {
-    let dir = tempfile::tempdir().unwrap();
+fn overflow_rows_round_trip_and_reuse_pages() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
     let path = dir.path().join("t.db");
-    let mut t = HeapTable::open(&path, DEFAULT_PAGE_SIZE, DEFAULT_POOL_SIZE).unwrap();
+    let index = dir.path().join("t.idx");
+    let open = || HeapTable::open_indexed(&path, &index, DEFAULT_PAGE_SIZE, 4, 1);
+    let mut t = open()?;
+    let make = |id, data: String| row(&[("id", json!(id)), ("data", json!(data))]);
+    let empty = make(1, String::new());
+    let n = DEFAULT_PAGE_SIZE - 10 - serde_json::to_vec(&empty)?.len();
+    let inline = make(1, "x".repeat(n));
+    let edge = make(2, "x".repeat(n + 1));
+    let wide = make(3, "界🦀".repeat(2000));
+    t.insert_row(&inline)?;
+    assert_eq!(t.num_pages()?, 1);
+    let (page, slot) = t.insert_row_returning_position(&edge)?;
+    t.insert_row(&wide)?;
+    let pages = t.num_pages()?;
+    drop(t);
+    let mut t = open()?;
+    assert_eq!(t.read_at(page, slot)?.as_ref(), Some(&edge));
+    assert_eq!(t.get_by_key(3)?.as_ref(), Some(&wide));
+    let projected = (0..pages)
+        .map(|i| t.scan_columns_pages(Some(&["id".into()]), i, i + 1, None))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(
+        projected.concat(),
+        (1..=3)
+            .map(|i| row(&[("id", json!(i))]))
+            .collect::<Vec<_>>()
+    );
+    t.delete_by_keys(&[3])?;
+    t.compact_pages()?;
+    drop(t);
+    let mut t = open()?;
+    t.insert_row(&wide)?;
+    assert_eq!(t.num_pages()?, pages);
+    assert_eq!(t.scan()?, [inline, edge, wide]);
+    Ok(())
+}
 
-    let huge = "x".repeat(10_000);
-    let err = t.insert_row(&row(&[("data", json!(huge))]));
-    assert!(err.is_err());
+/// 损坏或截断的续页不能返回部分内容或被回收
+#[test]
+fn broken_overflow_is_rejected() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("t.db");
+    let mut table = HeapTable::open(&path, 512, 2)?;
+    let (head, slot) =
+        table.insert_row_returning_position(&row(&[("data", json!("界".repeat(500)))]))?;
+    drop(table);
+    let original = std::fs::read(&path)?;
+    for offset in [0, 6, 14, 50, head as usize * 512 + 14] {
+        let mut damaged = original.clone();
+        damaged[offset] ^= 1;
+        std::fs::write(&path, &damaged)?;
+        let mut table = HeapTable::open(&path, 512, 2)?;
+        assert!(table.read_at(head, slot).is_err());
+        assert!(table.scan().is_err());
+        assert!(table.delete_at(head, slot).is_err());
+        drop(table);
+        assert!(std::fs::read(&path)? == damaged);
+    }
+    for missing in [1, 512] {
+        std::fs::write(&path, &original[..original.len() - missing])?;
+        assert!(HeapTable::open(&path, 512, 2).is_err());
+    }
+    Ok(())
+}
+
+/// 按完整编码长度校验一兆字节边界
+#[test]
+fn encoded_row_limit_includes_json_overhead() -> std::io::Result<()> {
+    use chusql_core_storage::heap::MAX_ROW_BYTES;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("limit.db");
+    let mut table = HeapTable::open(&path, DEFAULT_PAGE_SIZE, 64)?;
+    let overhead = serde_json::to_vec(&row(&[("value", json!(""))]))?.len();
+    let payload = "x".repeat(MAX_ROW_BYTES - overhead);
+    let exact = row(&[("value", json!(payload))]);
+    table.insert_row(&exact)?;
+    assert!(
+        table
+            .insert_row(&row(&[("value", json!(payload + "x"))]))
+            .is_err()
+    );
+    drop(table);
+    let mut table = HeapTable::open(&path, DEFAULT_PAGE_SIZE, 64)?;
+    assert!(table.scan()? == [exact]);
+    Ok(())
 }
 
 /// 重开文件数据还在

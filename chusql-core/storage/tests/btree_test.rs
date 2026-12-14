@@ -426,4 +426,46 @@ fn legacy_key_header_upgrades_only_when_long_keys_are_written() {
         &std::fs::read(&path).unwrap()[8..10],
         &128_u16.to_le_bytes()
     );
+    tree.insert(&[b'x'; 129], 3).unwrap();
+    drop(tree);
+    let mut tree = open(dir.path(), "legacy.idx");
+    assert_eq!(tree.get(&[b'x'; 129]).unwrap(), Some(3));
+    assert_eq!(tree.get(b"old").unwrap(), Some(1));
+    assert_eq!(
+        &std::fs::read(&path).unwrap()[8..10],
+        &(MAX_KEY_BYTES as u16).to_le_bytes()
+    );
+}
+
+/// 共享前缀的满长键跨节点仍按完整字节区分
+#[test]
+fn full_utf8_keys_preserve_suffixes_and_duplicates() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let prefix = "界".repeat(341);
+    let a = format!("{prefix}a");
+    let b = format!("{prefix}b");
+    let mut tree = open(dir.path(), "full.idx");
+    for n in 0..20 {
+        tree.insert(
+            if n % 2 == 0 {
+                a.as_bytes()
+            } else {
+                b.as_bytes()
+            },
+            n,
+        )?;
+    }
+    assert!(tree.insert(format!("{prefix}ab").as_bytes(), 21).is_err());
+    assert!(tree.delete(a.as_bytes(), 4)?);
+    drop(tree);
+    let mut tree = open(dir.path(), "full.idx");
+    assert_eq!(
+        tree.get_all(a.as_bytes())?,
+        [0, 2, 6, 8, 10, 12, 14, 16, 18]
+    );
+    assert_eq!(
+        tree.get_all(b.as_bytes())?,
+        [1, 3, 5, 7, 9, 11, 13, 15, 17, 19]
+    );
+    Ok(())
 }

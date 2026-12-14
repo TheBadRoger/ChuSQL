@@ -259,7 +259,7 @@ impl Server {
             return Ok(accounts);
         }
         for row in account_rows(&accounts)? {
-            HeapTable::encode_row(&row, self.cfg.page_size)?;
+            HeapTable::check_row(&row, &self.cfg)?;
         }
         let op = WalOp::Accounts {
             accounts: accounts.clone(),
@@ -534,7 +534,7 @@ impl Server {
             .into_iter()
             .chain(identity_rows(&accounts)?)
         {
-            HeapTable::encode_row(&row, self.cfg.page_size)?;
+            HeapTable::check_row(&row, &self.cfg)?;
         }
         let removed = previous
             .iter()
@@ -626,7 +626,7 @@ impl Server {
                     .checked_add(1)
                     .ok_or_else(|| Error::other("type id exhausted"))?;
                 definition.insert("id".into(), serde_json::json!(id));
-                HeapTable::encode_row(&definition, self.cfg.page_size)?;
+                HeapTable::check_row(&definition, &self.cfg)?;
                 rows.push(definition);
             }
         }

@@ -210,6 +210,24 @@ spec = do
                 `shouldReturn` Right
                     [[("id", VInt 1), ("qty", VInt 5), ("name", VStr "abc")]]
 
+        it "updates overflow rows and reopens full UTF-8 index keys" $ withTestSession $ \srv -> do
+            let prefix = replicate 341 '界'
+                body = replicate 4000 '长'
+            withServerEnv srv $ do
+                mapM_ (\sql -> ipcSql sql `shouldReturn` Right [])
+                    [ "CREATE TABLE notes (id INT, code STR, body STR)"
+                    , "CREATE INDEX ON notes (code)"
+                    , "INSERT INTO notes (id, code, body) VALUES (1, '" ++ prefix ++ "a', 'old'), (2, '" ++ prefix ++ "b', 'other')"
+                    , "UPDATE notes SET body = '" ++ body ++ "' WHERE id = 1"
+                    ]
+                ipcSql ("UPDATE notes SET code = '" ++ prefix ++ "ab' WHERE id = 1") >>= (`shouldSatisfy` isLeft)
+            closeConnection
+            openSessionIn (dataDir srv)
+            withServerEnv srv $ do
+                ipcSql ("SELECT body FROM notes WHERE code = '" ++ prefix ++ "a'") `shouldReturn` Right [[("body", VStr body)]]
+                ipcSql "DELETE FROM notes WHERE id = 1" `shouldReturn` Right []
+                ipcSql "SELECT id FROM notes" `shouldReturn` Right [[("id", VInt 2)]]
+
         it "keeps DECIMAL integer inputs and decimal ties through FFI and restart" $ do
             withTestSession $ \srv -> do
                 withServerEnv srv $

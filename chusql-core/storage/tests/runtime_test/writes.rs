@@ -352,7 +352,42 @@ fn apply_transaction_lands_upserts_and_deletes_together() {
     );
 }
 
-/// 超页写入不提交日志、不改数据且可继续使用
+/// 旧布局仍按单页和原键长拒绝超限写入
+#[test]
+fn legacy_layout_keeps_write_limits() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let data = tempfile::tempdir()?;
+    let path = write_config(data.path());
+    let config = std::fs::read_to_string(&path)?;
+    std::fs::write(
+        &path,
+        format!("{config}[page]\nsize = 4096\n[btree]\norder = 4\n"),
+    )?;
+    let c = open_storage(&path);
+    bootstrap(&c);
+    request_ok(
+        &c,
+        json!({"method":"insert","table":"items","row":{"id":1,"secret":"x".repeat(128)}}),
+    )?;
+    request_ok(
+        &c,
+        json!({"method":"create_index","table":"items","column":"secret"}),
+    )?;
+    let directory = data.path().join("databases/main");
+    let before = persisted_files(&directory)?;
+    for (value, reason) in [
+        (json!("界".repeat(43)), "index key is 129 bytes"),
+        (json!("x".repeat(4096)), "tuple too large"),
+        (json!(["ab", "c"]), "unsupported composite index key"),
+    ] {
+        let request = json!({"method":"insert","table":"items","row":{"id":2,"secret":value}});
+        assert!(send(&c, &request.to_string()).contains(reason));
+        assert!(persisted_files(&directory)? == before);
+    }
+    Ok(())
+}
+
+/// 超长写入不提交日志、不改数据且可继续使用
 #[test]
 fn oversized_writes_are_rejected_before_commit() -> Result<(), Box<dyn std::error::Error>> {
     let (c, data) = start_server();
@@ -363,7 +398,8 @@ fn oversized_writes_are_rejected_before_commit() -> Result<(), Box<dyn std::erro
     )?;
     let directory = data.path().join("databases/main");
     let before = persisted_files(&directory)?;
-    let oversized = serde_json::json!({"id":2,"secret":"x".repeat(10_000)});
+    let oversized =
+        serde_json::json!({"id":2,"secret":"x".repeat(chusql_core_storage::heap::MAX_ROW_BYTES)});
     let valid = serde_json::json!({"id":3,"secret":"pending"});
     let columns = serde_json::json!([{"name":"id","ty":"int"},{"name":"secret","ty":"str"}]);
     let requests = [
@@ -428,8 +464,8 @@ fn oversized_index_keys_are_rejected_before_commit() -> Result<(), Box<dyn std::
     )?;
     let directory = data.path().join("databases/main");
     let before = persisted_files(&directory)?;
-    let oversized = serde_json::json!({"id":2,"secret":"界".repeat(43)});
-    let valid = serde_json::json!({"id":3,"secret":"界".repeat(21) + "x"});
+    let oversized = serde_json::json!({"id":2,"secret":"界".repeat(341) + "xx"});
+    let valid = serde_json::json!({"id":3,"secret":"界".repeat(341) + "x"});
     for request in [
         serde_json::json!({"method":"insert","table":"items","row":oversized}),
         serde_json::json!({"method":"insert_batch","table":"items","rows":[valid,oversized]}),
@@ -448,7 +484,7 @@ fn oversized_index_keys_are_rejected_before_commit() -> Result<(), Box<dyn std::
             result["message"]
                 .as_str()
                 .unwrap_or("")
-                .contains("index key is 129 bytes"),
+                .contains("index key is 1025 bytes"),
             "{result}"
         );
         let after = persisted_files(&directory)?;
@@ -486,7 +522,7 @@ fn oversized_index_keys_are_rejected_before_commit() -> Result<(), Box<dyn std::
 fn oversized_existing_keys_do_not_commit_index_creation() -> Result<(), Box<dyn std::error::Error>>
 {
     let (c, data) = start_server();
-    let original = serde_json::json!({"id":1,"secret":"x".repeat(129)});
+    let original = serde_json::json!({"id":1,"secret":"x".repeat(1025)});
     request_ok(
         &c,
         serde_json::json!({"method":"insert","table":"items","row":original}),
@@ -504,7 +540,7 @@ fn oversized_existing_keys_do_not_commit_index_creation() -> Result<(), Box<dyn 
         rejected["message"]
             .as_str()
             .unwrap_or("")
-            .contains("index key is 129 bytes"),
+            .contains("index key is 1025 bytes"),
         "{rejected}"
     );
     assert_eq!(std::fs::read(directory.join("wal.log"))?, wal);

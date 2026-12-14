@@ -22,7 +22,8 @@ const SLOT: usize = 2;
 const CELL_FIXED: usize = 2 + 8;
 
 /// 键长上限：节点里的格子必须放得进一页
-pub const MAX_KEY_BYTES: usize = 128;
+pub const MAX_KEY_BYTES: usize = 1024;
+pub(crate) const PREVIOUS_KEY_BYTES: usize = 128;
 const LEGACY_KEY_BYTES: usize = 64;
 
 /// 一个节点最多几个键
@@ -37,7 +38,7 @@ fn max_cell_bytes() -> usize {
 
 /// 这个 order 放得进一页吗
 pub fn fits_in_page(page_size: usize, order: usize) -> bool {
-    order >= 2 && HEADER + max_keys(order) * (SLOT + max_cell_bytes()) <= page_size
+    order >= 2 && order <= max_order(page_size)
 }
 
 /// 一页最多几个孩子
@@ -107,7 +108,11 @@ fn write_meta(page: &mut Page, page_size: usize, order: usize, root: PageId) {
     page.zero();
     page.data[0..4].copy_from_slice(META_MAGIC);
     write_u32(page, OFF_PAGE_SIZE, page_size as u32);
-    write_u16(page, OFF_MAX_KEY, key_limit(page_size, order) as u16);
+    write_u16(
+        page,
+        OFF_MAX_KEY,
+        key_limit(page_size, order).min(PREVIOUS_KEY_BYTES) as u16,
+    );
     write_u64(page, OFF_ROOT, root);
     write_u16(page, OFF_ORDER, order as u16);
 }
@@ -346,8 +351,7 @@ impl DiskBTree {
     }
 
     /// 键太长直接报错，避免写坏节点
-    pub(crate) fn check_key(key: &[u8], page_size: usize, order: usize) -> io::Result<()> {
-        let limit = key_limit(page_size, order);
+    pub(crate) fn check_key(key: &[u8], limit: usize) -> io::Result<()> {
         if key.len() > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -363,7 +367,7 @@ impl DiskBTree {
 
     /// 按当前索引配置预检键长
     pub(crate) fn validate_key(&self, key: &[u8]) -> io::Result<()> {
-        Self::check_key(key, self.file.page_size(), self.order)
+        Self::check_key(key, key_limit(self.file.page_size(), self.order))
     }
 
     /// 读根页页号；空树是 None
@@ -438,7 +442,12 @@ impl DiskBTree {
         if key.len() > LEGACY_KEY_BYTES {
             let limit = key_limit(self.file.page_size(), self.order);
             let mut meta = self.file.read_page(META_PAGE)?;
-            if read_u16(&meta, OFF_MAX_KEY) as usize != limit {
+            if key.len() > read_u16(&meta, OFF_MAX_KEY) as usize {
+                let limit = if key.len() <= PREVIOUS_KEY_BYTES {
+                    limit.min(PREVIOUS_KEY_BYTES)
+                } else {
+                    limit
+                };
                 write_u16(&mut meta, OFF_MAX_KEY, limit as u16);
                 self.file.write_page(&meta)?;
             }

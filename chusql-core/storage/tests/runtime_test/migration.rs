@@ -440,7 +440,7 @@ fn drop_column_removes_column_index_and_values() {
 fn compact_packs_survivors_across_pages_and_reopens() -> Result<(), Box<dyn std::error::Error>> {
     let (c, data) = start_server();
     let rows: Vec<_> = (1..=40)
-        .map(|id| serde_json::json!({"id":id,"secret":format!("key{id:03}"),"pad":"x".repeat(300)}))
+        .map(|id| serde_json::json!({"id":id,"secret":format!("key{id:03}"),"pad":"x".repeat(if id % 4 == 0 { 10000 } else { 300 })}))
         .collect();
     request_ok(
         &c,

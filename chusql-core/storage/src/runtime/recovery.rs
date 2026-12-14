@@ -1,5 +1,5 @@
 use super::Server;
-use crate::heap::{HeapTable, scalar_int};
+use crate::heap::{HeapTable, row_key, scalar_int};
 use crate::protocol::Row;
 use crate::wal::{WalOp, committed_ops, records_after};
 use crate::{log_debug, log_info, log_warn};
@@ -103,6 +103,38 @@ impl Server {
 
     /// 重放一条操作：数据已经生效的不再重复写
     fn replay_op(&self, op: &WalOp) -> std::io::Result<()> {
+        // 小缓存可在一批行中途刷盘。仅凭唯一身份和完整内容跳过已写行。
+        if let WalOp::InsertBatch { table, rows } = op
+            && rows.len() > 1
+            && rows.iter().all(|row| row_key(row, "id").is_some())
+            && self.table_exists(table)?
+        {
+            let stored = self.with_table(table, |heap| heap.scan())?;
+            let known: std::collections::HashMap<_, _> = stored
+                .iter()
+                .filter_map(|row| row_key(row, "id").map(|key| (key, row)))
+                .collect();
+            let mut missing = Vec::new();
+            for row in rows {
+                match row_key(row, "id").and_then(|key| known.get(&key)) {
+                    Some(existing) if *existing != row => {
+                        return Err(std::io::Error::other("WAL row conflicts with stored id"));
+                    }
+                    Some(_) => {}
+                    None => missing.push(row.clone()),
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+            return self.apply_op(
+                &WalOp::InsertBatch {
+                    table: table.clone(),
+                    rows: missing,
+                },
+                &mut Vec::new(),
+            );
+        }
         if let WalOp::ReplaceSchema {
             table,
             switch: Some(switch),
