@@ -9,12 +9,13 @@ use crate::heap::{
     DUPLICATE_ID, HeapTable, check_index_key, enum_rank, key_of, row_key, scalar_int,
 };
 use crate::log;
+use crate::page_wal::sync_parent;
 use crate::protocol::{
     Account, ColumnStatWire, IDENTITIES_TABLE, IndexWire, Request, Response, Row, SchemaColumn,
     StorageOp, TYPES_TABLE, TableSchemaWire, USERS_TABLE, blocked_table, reserved_table,
     valid_storage_name,
 };
-use crate::wal::{Wal, WalOp, committed_ops, records_after};
+use crate::wal::{SchemaSwitch, Wal, WalOp, committed_ops, records_after};
 use crate::{log_debug, log_error, log_info, log_warn};
 
 // 进程内存储运行时：Haskell 侧经 ffi.rs 调进来。
@@ -206,8 +207,20 @@ impl Server {
     /// 新建服务器状态
     fn new(cfg: Config) -> std::io::Result<Self> {
         std::fs::create_dir_all(&cfg.data_dir)?;
-        let catalog = Catalog::load(cfg.data_dir.join("catalog.json"))?;
-        catalog.save(cfg.data_dir.join("catalog.json"))?;
+        let path = cfg.data_dir.join("catalog.json");
+        if cfg.data_dir.is_symlink()
+            || (path.try_exists()? && path.metadata()?.len() == 0)
+            || (!path.try_exists()? && std::fs::read_dir(&cfg.data_dir)?.next().is_some())
+        {
+            return Err(std::io::Error::other("missing or empty database catalog"));
+        }
+        let catalog = Catalog::load(&path)?;
+        catalog.save(&path)?;
+        Self::from_catalog(cfg, catalog)
+    }
+
+    /// 用已保存的字典绑定运行时和最终文件路径
+    fn from_catalog(cfg: Config, catalog: Catalog) -> std::io::Result<Self> {
         let wal = Wal::new(cfg.data_dir.join("wal.log"));
         let mvcc = crate::mvcc::Mvcc::open(&cfg.data_dir)?;
         let generations = catalog
@@ -418,18 +431,42 @@ impl Server {
                 object_id,
                 source,
                 target,
+            }
+            | WalOp::ReplaceSchema {
+                table,
+                switch:
+                    Some(SchemaSwitch {
+                        object_id,
+                        source,
+                        target,
+                    }),
+                ..
             } => {
                 let path = self.cfg.data_dir.join(format!("{table}.g{target}.db"));
-                if !path.is_file() {
+                if !path.is_file() || path.is_symlink() {
                     return Err(std::io::Error::other("migration target missing"));
                 }
-                let mut catalog = self
+                let mut current = self
                     .catalog
                     .lock()
                     .map_err(|_| std::io::Error::other("catalog lock poisoned"))?;
+                let mut catalog = current.clone();
                 catalog.set_generation(table, *object_id, source, target)?;
-                catalog.mark_compacted(table)?;
+                if let WalOp::ReplaceSchema {
+                    columns,
+                    rows,
+                    schema_version,
+                    ..
+                } = op
+                {
+                    catalog.set_columns_version(table, columns.clone(), *schema_version)?;
+                    catalog.rebuild_stats(table, rows)?;
+                } else {
+                    catalog.mark_compacted(table)?;
+                }
                 catalog.save(self.catalog_path())?;
+                *current = catalog;
+                drop(current);
                 self.generations
                     .write()
                     .map_err(|_| std::io::Error::other("generation lock poisoned"))?
@@ -688,6 +725,7 @@ impl Server {
             WalOp::CreateIndex { table, column } => self.apply_create_index(table, column),
             WalOp::DropIndex { table, column } => self.apply_drop_index(table, column),
             WalOp::ReplaceSchema {
+                switch: None,
                 table,
                 columns,
                 rows,
@@ -1083,6 +1121,58 @@ impl Server {
         self.validate_insert_ids(ops)
     }
 
+    /// 在写提交日志前完整写出新结构的堆和主索引
+    fn stage_schema(
+        &self,
+        table: &str,
+        write: impl FnOnce(&mut HeapTable) -> std::io::Result<()>,
+    ) -> std::io::Result<SchemaSwitch> {
+        use std::io::Error;
+        let schema = self
+            .catalog
+            .lock()
+            .map_err(|_| Error::other("catalog lock poisoned"))?
+            .describe(table)
+            .cloned()
+            .ok_or_else(|| Error::other("unknown table"))?;
+        let target = format!("{:032x}", timestamp()?);
+        let path = self.cfg.data_dir.join(format!("{table}.g{target}.db"));
+        let index = path.with_extension("idx");
+        if schema
+            .columns
+            .iter()
+            .any(|col| !valid_storage_name(&col.name))
+        {
+            return Err(Error::other("cannot migrate invalid legacy column name"));
+        }
+        if target == schema.file_generation || index.try_exists()? || index.is_symlink() {
+            return Err(Error::other("migration target already exists"));
+        }
+        std::fs::File::create_new(&path)?;
+        let result = (|| {
+            let mut shadow = HeapTable::open_with_indexes(
+                &path,
+                &[("id".to_owned(), index.clone())],
+                self.cfg.page_size,
+                self.cfg.btree_order,
+                self.cfg.pool_size,
+            )?;
+            write(&mut shadow)?;
+            shadow.flush()?;
+            sync_parent(&path)
+        })();
+        if let Err(error) = result {
+            crate::page_wal::remove(&path)?;
+            crate::page_wal::remove(&index)?;
+            return Err(error);
+        }
+        Ok(SchemaSwitch {
+            object_id: schema.object_id,
+            source: schema.file_generation,
+            target,
+        })
+    }
+
     /// 发布已预检的写集，数据与版本同步后推进检查点
     fn publish_group(&self, ops: &[WalOp]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.cfg.data_dir)?;
@@ -1211,8 +1301,28 @@ impl Server {
             }
         }
         self.ensure_mvcc()?;
-        let commit_lsn = wal.append_group(&ops)?;
+        let mut retired = Vec::new();
+        if let std::borrow::Cow::Owned(changes) = &mut ops
+            && let [
+                WalOp::ReplaceSchema {
+                    table,
+                    rows,
+                    switch,
+                    ..
+                },
+            ] = changes.as_mut_slice()
+        {
+            retired.push(self.table_path(table));
+            retired.extend(
+                self.index_columns(table)
+                    .iter()
+                    .map(|col| self.index_path(table, col)),
+            );
+            *switch = Some(self.stage_schema(table, |heap| heap.replace_all(rows))?);
+        }
+        // 追加失败也可能已有完整提交帧，重启后由 WAL 决定。
         self.recovery_required.store(true, Ordering::Release);
+        let commit_lsn = wal.append_group(&ops)?;
         self.page_lsn.store(commit_lsn, Ordering::Release);
         let mut deleted = Vec::new();
         for op in ops.iter() {
@@ -1259,6 +1369,13 @@ impl Server {
             }
         }
         self.recovery_required.store(false, Ordering::Release);
+        if !retired.is_empty() {
+            self.retired
+                .lock()
+                .map_err(|_| std::io::Error::other("retired file lock poisoned"))?
+                .push((commit_lsn, retired));
+            self.collect_retired()?;
+        }
         log_debug!(core, "WAL committed group at LSN {}", commit_lsn);
         Ok(())
     }
@@ -1431,6 +1548,15 @@ impl Server {
     fn rebuild_recovery_indexes(&self, records: &[(u64, WalOp)]) -> std::io::Result<()> {
         let mut tables = HashSet::new();
         for (_, op) in records {
+            if matches!(
+                op,
+                WalOp::ReplaceSchema {
+                    switch: Some(_),
+                    ..
+                }
+            ) {
+                continue;
+            }
             if let Some(table) = op.table() {
                 tables.insert(table.to_string());
             }
@@ -1457,6 +1583,33 @@ impl Server {
 
     /// 重放一条操作：数据已经生效的不再重复写
     fn replay_op(&self, op: &WalOp) -> std::io::Result<()> {
+        if let WalOp::ReplaceSchema {
+            table,
+            switch: Some(switch),
+            rows,
+            ..
+        } = op
+        {
+            let path = self
+                .cfg
+                .data_dir
+                .join(format!("{table}.g{}.db", switch.target));
+            if !path.is_file() || path.is_symlink() {
+                return Err(std::io::Error::other("schema migration target missing"));
+            }
+            let mut heap = HeapTable::open_with_indexes(
+                &path,
+                &[],
+                self.cfg.page_size,
+                self.cfg.btree_order,
+                self.cfg.pool_size,
+            )?;
+            if heap.scan()? != *rows {
+                return Err(std::io::Error::other(
+                    "schema migration rows differ from WAL",
+                ));
+            }
+        }
         if !matches!(op, WalOp::ReplaceAll { .. }) && self.op_already_applied(op)? {
             log_debug!(core, "WAL record already applied, skipping");
             return Ok(());
@@ -1868,13 +2021,7 @@ impl Server {
     ) -> std::io::Result<()> {
         use std::io::Error;
         let source = schema.file_generation;
-        let target = format!(
-            "{:032x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(Error::other)?
-                .as_nanos()
-        );
+        let target = format!("{:032x}", timestamp()?);
         let prefix = format!("{table}.g{target}");
         let path = self.cfg.data_dir.join(format!("{prefix}.db"));
         let indexes: Vec<_> = columns
@@ -3234,6 +3381,19 @@ impl Server {
                     },
                 }
             }
+            Request::SchemaSnapshot { table } => {
+                match self.with_existing_table(&table, |heap| {
+                    Ok(Response::SchemaSnapshot {
+                        rows: heap.scan()?,
+                        checkpoint: self.domain_checkpoint()?,
+                    })
+                }) {
+                    Ok(response) => response,
+                    Err(error) => Response::Error {
+                        message: error.to_string(),
+                    },
+                }
+            }
             Request::DomainSnapshot => match self.domain_snapshot() {
                 Ok(response) => response,
                 Err(error) => Response::Error {
@@ -3413,7 +3573,23 @@ impl Server {
                 table,
                 columns,
                 rows,
+                checkpoint,
             } => {
+                if let Some(expected) = checkpoint {
+                    match self.domain_checkpoint() {
+                        Ok(current) if current == expected => {}
+                        Ok(_) => {
+                            return Response::Error {
+                                message: "serialization_failure: schema snapshot changed".into(),
+                            };
+                        }
+                        Err(error) => {
+                            return Response::Error {
+                                message: error.to_string(),
+                            };
+                        }
+                    }
+                }
                 log_debug!(
                     request,
                     "replace_schema table={} cols={}",
@@ -3422,6 +3598,7 @@ impl Server {
                 );
                 let tname = table.clone();
                 let op = WalOp::ReplaceSchema {
+                    switch: None,
                     table,
                     columns,
                     rows,
@@ -3549,6 +3726,7 @@ impl Server {
             }
         }
         self.write_via_wal(WalOp::ReplaceSchema {
+            switch: None,
             table,
             columns,
             rows: Vec::new(),
@@ -4099,13 +4277,22 @@ struct Databases {
     named: Mutex<HashMap<String, Arc<Server>>>,
 }
 
+/// 生成候选目录和文件代次的时间标记
+fn timestamp() -> std::io::Result<u128> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .map_err(std::io::Error::other)
+}
+
 impl Databases {
     /// 装载系统库与已有的具名库
     fn new(cfg: Config) -> std::io::Result<Self> {
-        // 系统库按需创建：目录、字典与系统表缺失时自动补齐。
-        // 其余库只在 data/databases/<name>/ 下已存在时才装载，启动不会凭空建库。
-        let system = Arc::new(Self::open(&cfg, SYSTEM_DATABASE)?);
+        finish_system_publish(&cfg.data_dir)?;
         let root = cfg.data_dir.join("databases");
+        if root.is_symlink() {
+            return Err(std::io::Error::other("invalid database root"));
+        }
         std::fs::create_dir_all(&root)?;
         let canonical_root = std::fs::canonicalize(&root)?;
         if canonical_root.parent() != Some(std::fs::canonicalize(&cfg.data_dir)?.as_path()) {
@@ -4113,31 +4300,48 @@ impl Databases {
                 "database root escapes data directory",
             ));
         }
-        let mut named = HashMap::new();
-        for entry in std::fs::read_dir(root)? {
+        let mut directories = Vec::new();
+        for entry in std::fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
+            if entry.file_type()?.is_dir() && temporary_database(&name) {
+                std::fs::remove_dir_all(entry.path())?;
+                sync_parent(&entry.path())?;
+                continue;
+            }
             if entry.file_type()?.is_dir()
                 && valid_database(&name)
                 && !reserved_database(&name)
                 && name == name.to_ascii_lowercase()
-                && entry.path().join("catalog.json").is_file()
             {
+                if !entry.path().join("catalog.json").is_file() {
+                    if entry.path().join("wal.log").try_exists()?
+                        || entry.path().join("mvcc.json").try_exists()?
+                    {
+                        return Err(std::io::Error::other(format!(
+                            "missing database catalog: {name}"
+                        )));
+                    }
+                    continue;
+                }
                 if std::fs::canonicalize(entry.path())?.parent() != Some(canonical_root.as_path()) {
                     return Err(std::io::Error::other(
                         "database directory escapes database root",
                     ));
                 }
-                let mut config = cfg.clone();
-                config.data_dir = entry.path();
-                let server = Server::new(config)?;
-                server.recover_wal()?;
-                server.cleanup_generations()?;
-                server.rebuild_stats()?;
-                server.migrate_data()?;
-                server.compact_tables()?;
-                named.insert(name, Arc::new(server));
+                directories.push((name, entry.path()));
             }
+        }
+        let system_path = cfg.data_dir.join(SYSTEM_DATABASE);
+        if !directories.is_empty() && !system_path.join("catalog.json").is_file() {
+            return Err(std::io::Error::other(
+                "missing system catalog, restore a backup",
+            ));
+        }
+        let system = Arc::new(Self::open(&cfg, system_path)?);
+        let mut named = HashMap::new();
+        for (name, path) in directories {
+            named.insert(name, Arc::new(Self::open(&cfg, path)?));
         }
         {
             let mut catalog = system
@@ -4175,18 +4379,18 @@ impl Databases {
                 .lock()
                 .map_err(|_| std::io::Error::other("database lock poisoned"))?;
             for server in named.values() {
-                databases.assign_database_id(server)?;
+                let mut catalog = server
+                    .catalog
+                    .lock()
+                    .map_err(|_| std::io::Error::other("catalog lock poisoned"))?;
+                databases.assign_database_id(&mut catalog, server.catalog_path())?;
             }
         }
         Ok(databases)
     }
 
     /// 为数据库持久化不复用的编号
-    fn assign_database_id(&self, server: &Server) -> std::io::Result<()> {
-        let mut catalog = server
-            .catalog
-            .lock()
-            .map_err(|_| std::io::Error::other("catalog lock poisoned"))?;
+    fn assign_database_id(&self, catalog: &mut Catalog, path: PathBuf) -> std::io::Result<()> {
         if catalog.database_id == 0 {
             let mut system = self
                 .system
@@ -4196,23 +4400,17 @@ impl Databases {
             let id = system.reserve_object_id()?;
             system.save(self.system.catalog_path())?;
             catalog.database_id = id;
-            catalog.save(server.catalog_path())?;
+            catalog.object_high_water = catalog.object_high_water.max(id);
+            catalog.save(path)?;
         }
         Ok(())
     }
 
-    /// 按名字打开或新建一个库
-    fn open(cfg: &Config, name: &str) -> std::io::Result<Server> {
+    /// 统一恢复系统库和具名库
+    fn open(cfg: &Config, path: PathBuf) -> std::io::Result<Server> {
         let mut config = cfg.clone();
-        config.data_dir = cfg.data_dir.join(name);
+        config.data_dir = path;
         let server = Server::new(config)?;
-        if !server.catalog_path().is_file() {
-            server
-                .catalog
-                .lock()
-                .map_err(|_| std::io::Error::other("catalog lock poisoned"))?
-                .save(server.catalog_path())?;
-        }
         server.recover_wal()?;
         server.cleanup_generations()?;
         server.rebuild_stats()?;
@@ -4234,9 +4432,8 @@ impl Databases {
         }
         let guarded_write = if value.get("schema_guard").is_some() {
             match method.as_str() {
-                "scan" | "scan_shard" | "lookup_by_index" | "range_by_index" | "validate_write" => {
-                    false
-                }
+                "scan" | "schema_snapshot" | "scan_shard" | "lookup_by_index"
+                | "range_by_index" | "validate_write" => false,
                 "create_table" | "insert" | "insert_batch" | "delete_keys" | "replace_all"
                 | "replace_schema" | "drop_column" | "drop_table" | "create_index"
                 | "drop_index" => true,
@@ -4372,53 +4569,49 @@ impl Databases {
                 if reserved_database(&name) || named.contains_key(&name) {
                     return Err(Error::other("database already exists"));
                 }
+                let root = self.root.data_dir.join("databases");
+                let target = root.join(&name);
+                if target.try_exists()? || target.is_symlink() {
+                    return Err(Error::other("database directory already exists"));
+                }
+                let staged = root.join(format!(".creating-{name}-{}", timestamp()?));
+                std::fs::create_dir(&staged)?;
+                let mut catalog = Catalog::default();
+                self.assign_database_id(&mut catalog, staged.join("catalog.json"))?;
                 let mut cfg = self.root.clone();
-                cfg.data_dir = cfg.data_dir.join("databases").join(&name);
-                std::fs::create_dir(&cfg.data_dir)?;
-                let server = Server::new(cfg)?;
-                self.assign_database_id(&server)?;
-                server
-                    .catalog
-                    .lock()
-                    .map_err(|_| Error::other("catalog lock poisoned"))?
-                    .save(server.catalog_path())?;
-                named.insert(name, Arc::new(server));
+                cfg.data_dir = target.clone();
+                let server = Arc::new(Server::from_catalog(cfg, catalog)?);
+                std::fs::rename(&staged, &target)?;
+                named.insert(name, server);
+                sync_parent(&target)?;
                 return Ok(Response::Ok);
             }
             "drop_database" => {
                 if name == SYSTEM_DATABASE {
                     return Err(Error::other("cannot drop the system database"));
                 }
-                let holder = named
-                    .remove(&name)
+                let server = named
+                    .get(&name)
                     .ok_or_else(|| Error::other("unknown database"))?;
-                let server = match Arc::try_unwrap(holder) {
-                    Ok(server) => server,
-                    Err(holder) => {
-                        named.insert(name, holder);
-                        return Err(Error::other("database is in use"));
-                    }
-                };
+                if Arc::strong_count(server) != 1 {
+                    return Err(Error::other("database is in use"));
+                }
                 let root = std::fs::canonicalize(self.root.data_dir.join("databases"))?;
                 let target = std::fs::canonicalize(&server.cfg.data_dir)?;
-                if target.parent() != Some(root.as_path()) || !target.join("catalog.json").is_file()
+                if target != root.join(&name)
+                    || server.cfg.data_dir.is_symlink()
+                    || !target.join("catalog.json").is_file()
                 {
                     return Err(Error::other("invalid database directory"));
                 }
-                let config = server.cfg.clone();
-                drop(server);
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(Error::other)?
-                    .as_nanos();
-                let tombstone = root.join(format!(".dropped-{name}-{stamp}"));
-                if let Err(error) = std::fs::rename(&target, &tombstone) {
-                    named.insert(name, Arc::new(Server::new(config)?));
-                    return Err(error);
-                }
+                let tombstone = root.join(format!(".dropped-{name}-{}", timestamp()?));
+                std::fs::rename(&target, &tombstone)?;
+                named.remove(&name);
+                sync_parent(&tombstone)?;
                 std::fs::remove_dir_all(&tombstone).map_err(|e| {
                     Error::other(format!("database dropped; directory cleanup failed: {e}"))
                 })?;
+                sync_parent(&tombstone)?;
                 return Ok(Response::Ok);
             }
             "use_database" => {
@@ -4557,6 +4750,7 @@ fn concurrent_read(req: &Request) -> bool {
     matches!(
         req,
         Request::DomainSnapshot
+            | Request::SchemaSnapshot { .. }
             | Request::MvccPreview { .. }
             | Request::MvccRead { .. }
             | Request::MvccFinishRead { .. }
@@ -4567,6 +4761,21 @@ fn concurrent_read(req: &Request) -> bool {
             | Request::LookupByIndex { .. }
             | Request::RangeByIndex { .. }
     )
+}
+
+/// 只清理符合库名和时间标记规则的暂存目录
+fn temporary_database(name: &str) -> bool {
+    name.strip_prefix(".creating-")
+        .or_else(|| name.strip_prefix(".dropped-"))
+        .and_then(|suffix| suffix.rsplit_once('-'))
+        .is_some_and(|(db, stamp)| {
+            valid_database(db)
+                && !reserved_database(db)
+                && db == db.to_ascii_lowercase()
+                && stamp.len() >= 19
+                && stamp.bytes().all(|b| b.is_ascii_digit())
+                && stamp.parse::<u128>().is_ok()
+        })
 }
 
 /// 校验库名是否合法
@@ -4615,6 +4824,50 @@ fn lock_data_directory(cfg: &Config) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+/// 完成已确认的系统库切换，保留原库备份
+fn finish_system_publish(root: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Error;
+    let marker = root.join(".system-publish");
+    if marker.is_symlink() {
+        return Err(Error::other("invalid system publication marker"));
+    }
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    let (stamp, original): (u128, bool) = serde_json::from_slice(&std::fs::read(&marker)?)?;
+    let system = root.join("system");
+    let backup = root.join(format!("system-backup-{stamp}"));
+    let work = root.join(format!("bootstrap-work-{stamp}"));
+    let staged = work.join("system");
+    for path in [&system, &backup, &work, &staged] {
+        if path.is_symlink() || (path.try_exists()? && !path.is_dir()) {
+            return Err(Error::other("invalid system publication directory"));
+        }
+    }
+    if staged.try_exists()? {
+        let catalog = staged.join("catalog.json");
+        if !catalog.is_file() || Catalog::load(catalog)?.all_tables().is_empty() {
+            return Err(Error::other("missing staged system catalog"));
+        }
+        match (original, system.try_exists()?, backup.try_exists()?) {
+            (true, true, false) => {
+                std::fs::rename(&system, &backup)?;
+                sync_parent(&backup)?;
+            }
+            (true, false, true) | (false, false, false) => {}
+            _ => return Err(Error::other("ambiguous system publication state")),
+        }
+        std::fs::rename(&staged, &system)?;
+        sync_parent(&system)?;
+        sync_parent(&staged)?;
+    }
+    if !system.join("catalog.json").is_file() || backup.try_exists()? != original {
+        return Err(Error::other("incomplete system publication"));
+    }
+    std::fs::remove_file(&marker)?;
+    sync_parent(&marker)
+}
+
 /// 复制系统目录并拒绝链接文件
 fn copy_system_directory(
     source: &std::path::Path,
@@ -4632,12 +4885,14 @@ fn copy_system_directory(
         if ty.is_dir() {
             copy_system_directory(&entry.path(), &target.join(entry.file_name()))?;
         } else if ty.is_file() {
-            std::fs::copy(entry.path(), target.join(entry.file_name()))?;
+            let path = target.join(entry.file_name());
+            std::fs::copy(entry.path(), &path)?;
+            std::fs::File::open(path)?.sync_all()?;
         } else {
             return Err(std::io::Error::other("unsupported system directory entry"));
         }
     }
-    Ok(())
+    sync_parent(&target.join("catalog.json"))
 }
 
 /// 构造可重建的系统表结构
@@ -4704,42 +4959,28 @@ fn maintenance_candidate(
     }
     let mut missing_data = Vec::new();
     let mut catalog = match Catalog::load(&catalog_path) {
-        Ok(catalog) => catalog,
-        Err(_) => {
-            for entry in std::fs::read_dir(&cfg.data_dir).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                if entry.path().extension().and_then(|s| s.to_str()) == Some("db") {
-                    let name = entry
-                        .path()
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if !schemas.iter().any(|(known, _)| *known == name) {
-                        return Err(format!(
-                            "cannot reconstruct unknown system table schema: {name}"
-                        ));
-                    }
-                }
-            }
-            Catalog::default()
+        Ok(catalog) if !catalog.all_tables().is_empty() => catalog,
+        Ok(catalog)
+            if std::fs::read_dir(&cfg.data_dir)
+                .map_err(|e| e.to_string())?
+                .next()
+                .is_none() =>
+        {
+            catalog
         }
+        _ if mode == "recover" && !catalog_path.with_extension("recovery.pending").exists() => {
+            let mirror = Catalog::load(catalog_path.with_extension("recovery"))
+                .map_err(|e| e.to_string())?;
+            if mirror.all_tables().is_empty() {
+                return Err(
+                    "cannot reconstruct system object IDs without a trusted catalog backup".into(),
+                );
+            }
+            mirror
+        }
+        Err(error) => return Err(error.to_string()),
+        _ => return Err("missing or incomplete system catalog".into()),
     };
-    if catalog.all_tables().is_empty() {
-        for entry in std::fs::read_dir(&cfg.data_dir).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("db") {
-                let name = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !schemas.iter().any(|(known, _)| *known == name) {
-                    return Err(format!(
-                        "cannot reconstruct unknown system table schema: {name}"
-                    ));
-                }
-            }
-        }
-    }
     for (name, columns) in &schemas {
         let file = cfg.data_dir.join(format!("{name}.db"));
         if let Some(schema) = catalog
@@ -4865,6 +5106,7 @@ impl Storage {
         let loaded = config::load(config_path)?;
         let cfg = loaded.config;
         let _lock = lock_data_directory(&cfg).map_err(|e| e.to_string())?;
+        finish_system_publish(&cfg.data_dir).map_err(|e| e.to_string())?;
         let input: serde_json::Value = serde_json::from_str(request).map_err(|e| e.to_string())?;
         let mode = input
             .get("mode")
@@ -4887,10 +5129,7 @@ impl Storage {
         for row in &types {
             type_definition_name(row).map_err(|e| e.to_string())?;
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
+        let stamp = timestamp().map_err(|e| e.to_string())?;
         let system = cfg.data_dir.join("system");
         if system.is_symlink() {
             return Err("system directory cannot be a symbolic link".into());
@@ -4898,7 +5137,8 @@ impl Storage {
         let work = cfg.data_dir.join(format!("bootstrap-work-{stamp}"));
         let backup = cfg.data_dir.join(format!("system-backup-{stamp}"));
         let staged = work.join("system");
-        std::fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+        std::fs::create_dir(&work).map_err(|e| e.to_string())?;
+        std::fs::create_dir(&staged).map_err(|e| e.to_string())?;
         if mode != "reset" && system.exists() {
             copy_system_directory(&system, &staged).map_err(|e| e.to_string())?;
         }
@@ -4923,20 +5163,27 @@ impl Storage {
                 }
             }
         }
-        if system.exists() {
-            std::fs::rename(&system, &backup).map_err(|e| e.to_string())?;
-        }
-        if let Err(err) = std::fs::rename(&staged, &system) {
-            if backup.exists() {
-                std::fs::rename(&backup, &system).map_err(|rollback| {
-                    format!(
-                        "publish failed: {err}; rollback failed: {rollback}; backup: {}",
-                        backup.display()
-                    )
-                })?;
-            }
-            return Err(format!("cannot publish repaired system directory: {err}"));
-        }
+        let marker = cfg.data_dir.join(".system-publish");
+        let pending = work.join("publish.pending");
+        // 同步候选与发布意图后才允许移动原库。
+        let publish = || -> std::io::Result<()> {
+            sync_parent(&staged.join("catalog.json"))?;
+            sync_parent(&staged)?;
+            sync_parent(&work)?;
+            let file = std::fs::File::create_new(&pending)?;
+            serde_json::to_writer(&file, &(stamp, system.try_exists()?))?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&pending, &marker)?;
+            sync_parent(&marker)?;
+            finish_system_publish(&cfg.data_dir)
+        };
+        publish().map_err(|e| {
+            format!(
+                "system publication failed: {e}, candidate: {}",
+                work.display()
+            )
+        })?;
         serde_json::to_string(&serde_json::json!({"status":"maintenance", "mode":mode, "backup":backup, "candidate":work,
             "message":"System maintenance completed. Business databases were preserved."})).map_err(|e| e.to_string())
     }
@@ -5096,6 +5343,73 @@ mod migration_tests {
             object_id: None,
         })?;
         Ok(server)
+    }
+
+    /// 候选写入空间用尽后保留原表和提交点
+    #[test]
+    fn schema_staging_disk_full_keeps_original() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let server = items_server(dir.path())?;
+        let row: Row = serde_json::from_value(json!({"id":1,"name":"old"}))?;
+        server.write_via_wal(WalOp::Insert {
+            table: "items".into(),
+            row: row.clone(),
+        })?;
+        let before = server.domain_checkpoint()?;
+        let catalog = std::fs::read(server.catalog_path())?;
+        let error = server
+            .stage_schema("items", |heap| {
+                heap.insert_row(&serde_json::from_value(json!({"id":2,"label":"partial"}))?)?;
+                Err(std::io::ErrorKind::StorageFull.into())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(server.domain_checkpoint()?, before);
+        assert_eq!(std::fs::read(server.catalog_path())?, catalog);
+        assert_eq!(
+            server.with_existing_table("items", |heap| heap.scan())?,
+            vec![row]
+        );
+        assert!(!std::fs::read_dir(dir.path())?.any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("items.g")
+        }));
+        Ok(())
+    }
+
+    /// 目录改名前后中断均能反复恢复且留存备份
+    #[test]
+    fn system_publication_resumes_at_each_rename() -> std::io::Result<()> {
+        for stage in 0..=2 {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path();
+            let old = root.join("system");
+            let backup = root.join("system-backup-42");
+            let staged = root.join("bootstrap-work-42/system");
+            std::fs::create_dir(&old)?;
+            std::fs::write(old.join("sentinel"), b"original")?;
+            drop(items_server(&staged)?);
+            std::fs::write(root.join(".system-publish"), b"[42,true]")?;
+            if stage >= 1 {
+                std::fs::rename(&old, &backup)?;
+            }
+            if stage == 2 {
+                std::fs::rename(&staged, &old)?;
+            }
+            for _ in 0..2 {
+                finish_system_publish(root)?;
+                assert_eq!(std::fs::read(backup.join("sentinel"))?, b"original");
+                assert!(
+                    Catalog::load(old.join("catalog.json"))?
+                        .describe("items")
+                        .is_some()
+                );
+                assert!(!root.join(".system-publish").exists());
+            }
+        }
+        Ok(())
     }
 
     /// 发布前拒绝过期提交点或被替换的写集

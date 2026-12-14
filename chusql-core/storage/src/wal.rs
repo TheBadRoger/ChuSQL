@@ -27,6 +27,14 @@ const OP_DROP_TABLE: u8 = 12;
 const OP_CREATE_INDEX: u8 = 13;
 const OP_DROP_INDEX: u8 = 14;
 const OP_MIGRATE: u8 = 15;
+const OP_SWITCH_SCHEMA: u8 = 16;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SchemaSwitch {
+    pub object_id: u64,
+    pub source: String,
+    pub target: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum WalOp {
@@ -73,6 +81,7 @@ pub enum WalOp {
         rows: Vec<Row>,
     },
     ReplaceSchema {
+        switch: Option<SchemaSwitch>,
         table: String,
         columns: Vec<SchemaColumn>,
         schema_version: Option<u64>,
@@ -137,6 +146,8 @@ struct DropColumnPayload {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ReplaceSchemaPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch: Option<SchemaSwitch>,
     columns: Vec<SchemaColumn>,
     #[serde(default)]
     schema_version: Option<u64>,
@@ -186,14 +197,14 @@ impl Wal {
     fn with_handle<R>(&self, f: impl FnOnce(&mut File) -> io::Result<R>) -> io::Result<R> {
         let mut slot = self.handle.lock().unwrap();
         if slot.is_none() {
-            *slot = Some(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&self.path)?,
-            );
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&self.path)?;
+            crate::page_wal::sync_parent(&self.path)?;
+            *slot = Some(file);
         }
         f(slot.as_mut().expect("just opened"))
     }
@@ -354,7 +365,8 @@ impl Wal {
         f.write_all(&lsn.to_le_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(pending, checkpoint)
+        std::fs::rename(pending, &checkpoint)?;
+        crate::page_wal::sync_parent(&checkpoint)
     }
 
     /// 读检查点 LSN
@@ -474,14 +486,15 @@ fn encode(op: &WalOp, lsn: u64) -> io::Result<Vec<u8>> {
             .map_err(io::Error::other)?;
             (OP_DROP_COLUMN, table.clone(), p)
         }
-        WalOp::ReplaceSchema { table, columns, rows, schema_version } => {
+        WalOp::ReplaceSchema { table, columns, rows, schema_version, switch } => {
             let p = serde_json::to_vec(&ReplaceSchemaPayload {
+                switch: switch.clone(),
                 columns: columns.clone(),
                 schema_version: *schema_version,
                 rows: rows.clone(),
             })
             .map_err(io::Error::other)?;
-            (OP_REPLACE_SCHEMA, table.clone(), p)
+            (if switch.is_some() { OP_SWITCH_SCHEMA } else { OP_REPLACE_SCHEMA }, table.clone(), p)
         }
         WalOp::CreateTable { table, columns, object_id } => (
             OP_CREATE_TABLE,
@@ -648,10 +661,24 @@ fn decode_body(body: &[u8]) -> Result<(u64, WalOp), String> {
                 rows: p.rows,
             }
         }
-        OP_REPLACE_SCHEMA => {
+        OP_REPLACE_SCHEMA | OP_SWITCH_SCHEMA => {
             let p: ReplaceSchemaPayload = serde_json::from_slice(payload)
                 .map_err(|e| format!("bad replace_schema payload: {}", e))?;
+            if (op_type == OP_SWITCH_SCHEMA) != p.switch.is_some()
+                || p.switch.as_ref().is_some_and(|s| {
+                    !crate::protocol::valid_storage_name(&table)
+                        || s.object_id == 0
+                        || !crate::catalog::valid_generation(&s.source)
+                        || s.source == s.target
+                        || s.target.is_empty()
+                        || !crate::catalog::valid_generation(&s.target)
+                        || p.schema_version.is_none_or(|v| v == 0)
+                })
+            {
+                return Err("invalid schema switch".into());
+            }
             WalOp::ReplaceSchema {
+                switch: p.switch,
                 table,
                 columns: p.columns,
                 schema_version: p.schema_version,

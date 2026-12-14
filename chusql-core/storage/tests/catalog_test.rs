@@ -4,6 +4,31 @@ use serde_json::json;
 
 // 数据字典测试：补列、去重、未知表。
 
+/// 已分配库编号后不能从存活对象猜测编号上限
+#[test]
+fn missing_high_water_marks_fail_closed() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("catalog.json");
+    let mut catalog = Catalog::default();
+    catalog.database_id = catalog.reserve_object_id()?;
+    catalog.create_table("removed", vec![])?;
+    catalog.drop_table("removed")?;
+    for key in ["object_high_water", "identity_high_water"] {
+        let mut saved = json!(catalog);
+        saved.as_object_mut().unwrap().remove(key);
+        let bytes = serde_json::to_vec(&saved)?;
+        std::fs::write(&path, &bytes)?;
+        assert!(
+            Catalog::load(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("high water")
+        );
+        assert_eq!(std::fs::read(&path)?, bytes);
+    }
+    Ok(())
+}
+
 /// 结构变化递增版本，数据及重复应用不变
 #[test]
 fn schema_versions_track_structure_and_survive_reload() {

@@ -635,12 +635,14 @@ fn schema_versions_survive_checkpoint_failure_and_repeated_recovery()
         let wal = Wal::new(directory.join("wal.log"));
         wal.append_group(&[
             WalOp::ReplaceSchema {
+                switch: None,
                 table: "versioned".into(),
                 columns: vec![],
                 rows: vec![],
                 schema_version: Some(1),
             },
             WalOp::ReplaceSchema {
+                switch: None,
                 table: "versioned".into(),
                 columns: columns.clone(),
                 rows: vec![],
@@ -1436,6 +1438,7 @@ fn domain_alter_snapshot_conflicts_and_recovers() -> Result<(), Box<dyn std::err
         serde_json::from_value(serde_json::json!([{"name":"base","ty":"int","default":6},
         {"name":"check_positive","ty":"bool","check":"VALUE > 0"}]))?;
     wal.append_group(&[WalOp::ReplaceSchema {
+        switch: None,
         table: "__system_domain_qty".into(),
         columns: recovered_columns,
         rows: vec![],
@@ -1553,6 +1556,38 @@ fn offline_maintenance_preserves_data_and_rejects_live_storage()
     assert!(failure.contains("repair would require"));
     assert_eq!(std::fs::read(system.join("catalog.json"))?, before);
     assert!(!system.join("__system_users.db").exists());
+    Ok(())
+}
+
+/// 缺少可信的编号备份时拒绝重建并保留原始文件
+#[test]
+fn offline_recovery_requires_trusted_counters() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let data = tempfile::tempdir()?;
+    let config = write_config(data.path());
+    let types = type_seed_request()["types"].clone();
+    let seed = json!({"mode":"reset","user":"root","password_hash":"hash","types":types});
+    Storage::maintenance(config.to_str(), &seed.to_string())?;
+    let system = data.path().join("system");
+    let path = system.join("catalog.json");
+    let mut catalog: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    catalog
+        .as_object_mut()
+        .unwrap()
+        .remove("identity_high_water");
+    let broken = serde_json::to_vec(&catalog)?;
+    std::fs::write(&path, &broken)?;
+    std::fs::remove_file(system.join("catalog.recovery"))?;
+    let credentials = std::fs::read(system.join("__system_users.db"))?;
+    let recover = json!({"mode":"recover","types":types});
+    let error = Storage::maintenance(config.to_str(), &recover.to_string()).unwrap_err();
+    assert!(error.contains("trusted catalog backup"), "{error}");
+    assert_eq!(std::fs::read(path)?, broken);
+    assert_eq!(
+        std::fs::read(system.join("__system_users.db"))?,
+        credentials
+    );
+    assert!(!data.path().join(".system-publish").exists());
     Ok(())
 }
 
@@ -2887,6 +2922,17 @@ fn legacy_column_names_remain_recoverable() -> Result<(), Box<dyn std::error::Er
         rows["rows"],
         serde_json::json!([{"id":1,"old.name":null},legacy])
     );
+    let rejected = send(
+        &mut c,
+        r#"{"method":"replace_schema","table":"items","columns":[{"name":"id","ty":"int"}],"rows":[]}"#,
+    );
+    assert!(
+        rejected.contains("invalid legacy column name"),
+        "{rejected}"
+    );
+    let preserved: serde_json::Value =
+        serde_json::from_str(&send(&mut c, r#"{"method":"scan","table":"items"}"#))?;
+    assert_eq!(preserved, rows);
     request_ok(
         &mut c,
         serde_json::json!({"method":"insert","table":"items","row":{"id":3,"name":"valid"}}),
@@ -4753,6 +4799,128 @@ fn scan_empty_table_after_create() {
     let r = send(&mut c, r#"{"method":"scan","table":"empty_t"}"#);
     assert!(r.contains(r#""status":"rows""#), "scan: {}", r);
     assert!(r.contains(r#""rows":[]"#), "scan: {}", r);
+}
+
+/// 重启只清除未发布的候选库和已删除的目录
+#[test]
+fn interrupted_database_renames_do_not_resurrect_or_reuse_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    use chusql_core_storage::catalog::Catalog;
+    use serde_json::json;
+    let (server, data) = start_server();
+    let root = data.path().join("databases");
+    let mut c = connect()?;
+    request_ok(
+        &mut c,
+        json!({"method":"create_database","database":"gone"}),
+    )?;
+    let old = Catalog::load(root.join("gone/catalog.json"))?.database_id;
+    drop(c);
+    drop(server);
+    let dropped = root.join(".dropped-gone-1797223775862912307");
+    let creating = root.join(".creating-newdb-1797223775862912308");
+    let unknown = root.join(".creating-unrelated-files");
+    std::fs::rename(root.join("gone"), &dropped)?;
+    std::fs::create_dir(&creating)?;
+    std::fs::write(creating.join("catalog.json.pending"), b"partial")?;
+    std::fs::create_dir(&unknown)?;
+    for _ in 0..2 {
+        let _restarted = restart_at(data.path())?;
+        assert!(!dropped.exists() && !creating.exists() && unknown.is_dir());
+        let names: serde_json::Value =
+            serde_json::from_str(&send_raw(&mut connect()?, r#"{"method":"list_databases"}"#))?;
+        assert_eq!(names["status"], "tables");
+        assert!(
+            !names["tables"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "gone" || n == "newdb")
+        );
+    }
+    let _restarted = restart_at(data.path())?;
+    request_ok(
+        &mut connect()?,
+        json!({"method":"create_database","database":"gone"}),
+    )?;
+    assert!(Catalog::load(root.join("gone/catalog.json"))?.database_id > old);
+    Ok(())
+}
+
+/// 结构校验后有新写入时拒绝提交旧快照
+#[test]
+fn schema_snapshot_rejects_intervening_writes() -> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+    let (_server, _data) = start_server();
+    let mut c = connect()?;
+    request_ok(
+        &mut c,
+        json!({"method":"insert","table":"items","row":{"id":1}}),
+    )?;
+    let snapshot: serde_json::Value = serde_json::from_str(&send(
+        &mut c,
+        r#"{"method":"schema_snapshot","table":"items"}"#,
+    ))?;
+    assert_eq!(snapshot["rows"], json!([{"id":1}]));
+    request_ok(
+        &mut c,
+        json!({"method":"insert","table":"items","row":{"id":2}}),
+    )?;
+    let replace = json!({"method":"replace_schema","table":"items","checkpoint":snapshot["checkpoint"],
+        "columns":[{"name":"key","ty":"int"}],"rows":[{"key":1}]});
+    let response = send(&mut c, &replace.to_string());
+    assert!(response.contains("serialization_failure"), "{response}");
+    let rows: serde_json::Value =
+        serde_json::from_str(&send(&mut c, r#"{"method":"scan","table":"items"}"#))?;
+    assert_eq!(rows["rows"], json!([{"id":1},{"id":2}]));
+    Ok(())
+}
+
+/// 提交日志后目录落盘失败，重启时一次切换列和行
+#[test]
+fn schema_switch_preserves_old_files_until_recovery() -> Result<(), Box<dyn std::error::Error>> {
+    use chusql_core_storage::catalog::Catalog;
+    use serde_json::json;
+    let (server, data) = start_server();
+    let mut c = connect()?;
+    request_ok(
+        &mut c,
+        json!({"method":"insert","table":"items","row":{"id":1,"name":"old"}}),
+    )?;
+    let dir = data.path().join("databases/main");
+    let catalog = dir.join("catalog.json");
+    let old = Catalog::load(&catalog)?.describe("items").unwrap().clone();
+    let heap = std::fs::read(dir.join("items.db"))?;
+    let pending = dir.join("catalog.json.pending");
+    std::fs::create_dir(&pending)?;
+    let replace = json!({"method":"replace_schema","table":"items",
+        "columns":[{"name":"id","ty":"int"},{"name":"label","ty":"str"}],
+        "rows":[{"id":1,"label":"old"}]});
+    let failed = send(&mut c, &replace.to_string());
+    assert!(failed.contains("error"), "{failed}");
+    assert_eq!(std::fs::read(dir.join("items.db"))?, heap);
+    assert_eq!(
+        Catalog::load(&catalog)?.describe("items").unwrap().columns,
+        old.columns
+    );
+    drop(c);
+    drop(server);
+    std::fs::remove_dir(pending)?;
+    for _ in 0..2 {
+        let _restarted = restart_at(data.path())?;
+        let saved = Catalog::load(&catalog)?;
+        let current = saved.describe("items").unwrap();
+        assert_eq!(current.object_id, old.object_id);
+        assert_eq!(current.schema_version, old.schema_version + 1);
+        assert!(!current.file_generation.is_empty());
+        assert!(!dir.join("items.db").exists());
+        let rows: serde_json::Value = serde_json::from_str(&send(
+            &mut connect()?,
+            r#"{"method":"scan","table":"items"}"#,
+        ))?;
+        assert_eq!(rows["rows"], replace["rows"]);
+    }
+    Ok(())
 }
 
 /// 约束元数据落盘；replace_schema 换列与行

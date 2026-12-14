@@ -460,7 +460,18 @@ instance MonadStorage IPCStorage where
     createTable name cols = IPCStorage $ \env -> ask env "create_table" (ReqCreateTable name (map toWire cols)) okOnly
 
     -- \| ALTER：整表换列定义与全部行
-    replaceSchema name cols rows = IPCStorage $ \env -> ask env "replace_schema" (ReqReplaceSchema name (map toWire cols) rows) okOnly
+    replaceSchema name cols rows = IPCStorage $ \env -> ask env "replace_schema" (ReqReplaceSchema name (map toWire cols) rows Nothing) okOnly
+
+    -- | 提交时复查读旧行时的数据库提交点
+    alterRows name change = IPCStorage $ \env -> do
+        current <- ask env "schema_snapshot" (ReqSchemaSnapshot name) $ \case
+            RespSchemaSnapshot rows checkpoint -> Just (rows, checkpoint)
+            _ -> Nothing
+        case current of
+            Left err -> pure (Left err)
+            Right (old, checkpoint) -> case change old of
+                Left err -> pure (Left err)
+                Right (cols, rows) -> ask env "replace_schema" (ReqReplaceSchema name (map toWire cols) rows (Just checkpoint)) okOnly
 
     -- \| 发 DropTable
     dropTable name = IPCStorage (`doDropTable` name)

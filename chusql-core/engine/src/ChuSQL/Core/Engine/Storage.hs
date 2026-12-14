@@ -129,6 +129,14 @@ class (Monad m) => MonadStorage m where
     -- \| ALTER 用：整表换列定义与全部行
     replaceSchema :: String -> [(String, Column)] -> [Row] -> m (Either String ())
 
+    -- | 在同一份旧数据上校验并切换结构
+    alterRows :: String -> ([Row] -> Either String ([(String, Column)], [Row])) -> m (Either String ())
+    alterRows name change = do
+        current <- scan name
+        case current >>= change of
+            Left err -> pure (Left err)
+            Right (cols, rows) -> replaceSchema name cols rows
+
     -- | 校验完整快照后原子修改领域定义
     alterDomain :: String -> (Database -> Either String [(String, Column)]) -> m (Either String ())
     alterDomain _ _ = pure (Left "atomic domain alteration is unavailable in this storage")

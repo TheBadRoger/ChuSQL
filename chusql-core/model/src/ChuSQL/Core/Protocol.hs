@@ -121,7 +121,8 @@ data Request
     | ReqCreateIndex String String
     | ReqDropIndex String String
     | ReqDropColumn String String
-    | ReqReplaceSchema String [SchemaColumn] [Row]
+    | ReqSchemaSnapshot String
+    | ReqReplaceSchema String [SchemaColumn] [Row] (Maybe String)
     | ReqDomainSnapshot
     | ReqDatabaseSnapshot (Maybe String)
     | ReqMvccBegin Bool
@@ -274,12 +275,14 @@ instance ToJSON Request where
             , "table" .= t
             , "column" .= c
             ]
-    toJSON (ReqReplaceSchema t cols rs) =
+    toJSON (ReqSchemaSnapshot t) = object ["method" .= ("schema_snapshot" :: T.Text), "table" .= t]
+    toJSON (ReqReplaceSchema t cols rs checkpoint) =
         object
             [ "method" .= ("replace_schema" :: T.Text)
             , "table" .= t
             , "columns" .= cols
             , "rows" .= map rowToJSON rs
+            , "checkpoint" .= checkpoint
             ]
     toJSON (ReqMvccBegin serializable) = object ["method" .= ("mvcc_begin" :: T.Text), "serializable" .= serializable]
     toJSON (ReqMvccBeginLazy serializable sources) = object $
@@ -457,6 +460,7 @@ data Response
     = RespPong
     | RespAccounts [Account]
     | RespRows [Row]
+    | RespSchemaSnapshot [Row] String
     | RespTables [String]
     | RespSchema TableInfo
     | RespNoIndex
@@ -477,6 +481,7 @@ instance FromJSON Response where
             "ok" -> pure RespOk
             "no_index" -> pure RespNoIndex
             "rows" -> RespRows <$> (o .: "rows" >>= mapM rowFromJSON)
+            "schema_snapshot" -> RespSchemaSnapshot <$> (o .: "rows" >>= mapM rowFromJSON) <*> o .: "checkpoint"
             "tables" -> RespTables <$> o .: "tables"
             "error" -> RespError <$> o .: "message"
             "schema" -> RespSchema <$> parseJSON (A.Object o)

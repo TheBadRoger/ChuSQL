@@ -1260,6 +1260,11 @@ objectPrivilegeSpec = describe "stable object privileges" $ do
         mustRun (beStatement system "CREATE TABLE __system_grants (role VARCHAR(64), privilege VARCHAR(16), object VARCHAR(128))")
         mustRun (beStatement system "INSERT INTO __system_grants (role, privilege, object) VALUES ('alice', 'select', 'test.users')")
         authorizeSql service (Ordinary testAccount) "SELECT * FROM users" `shouldReturn` Right ()
+        let business = beWithDatabase backend "test"
+        mustRun (beStatement business "ALTER TABLE users ADD COLUMN legacy_name TEXT")
+        mustRun (beStatement business "ALTER TABLE users RENAME COLUMN legacy_name TO label")
+        fresh <- newPrivileges backend
+        authorizeSql fresh (Ordinary testAccount) "SELECT label FROM users" `shouldReturn` Right ()
         mustRun (beStatement system "INSERT INTO __system_grants (role, privilege, object) VALUES ('bob', 'select', 'test.users')")
         authorizeSql service (Ordinary testAccount{accountUser = "bob"}) "SELECT * FROM users" `shouldReturn` Left (PrivilegeError "forbidden" "permission denied: SELECT ON users")
     it "recovers a durable creator intent after table creation and cancels absent objects" $ withIpcStorage $ do

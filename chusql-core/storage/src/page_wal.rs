@@ -43,7 +43,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// 同步目录中的创建、替换与删除
-fn sync_parent(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(
         path.parent()

@@ -23,6 +23,7 @@ fn schema_versions_round_trip_and_legacy_hide_decodes() {
             schema_version: Some(3),
         },
         WalOp::ReplaceSchema {
+            switch: None,
             table: "t".into(),
             columns: vec![],
             rows: vec![],

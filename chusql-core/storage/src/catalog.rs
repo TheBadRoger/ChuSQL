@@ -72,14 +72,42 @@ pub struct Catalog {
 impl Catalog {
     /// 从文件读；不存在给空字典
     pub fn load<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        if !path.as_ref().exists() {
+        if path.as_ref().is_symlink() {
+            return Err(io::Error::other("catalog cannot be a symbolic link"));
+        }
+        if !path.as_ref().try_exists()? {
             return Ok(Catalog::default());
         }
         let bytes = std::fs::read(path)?;
         if bytes.is_empty() {
             return Ok(Catalog::default());
         }
-        let mut catalog: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let counters = ["database_id", "object_high_water", "identity_high_water"];
+        let modern = counters.iter().any(|key| value.get(key).is_some());
+        let complete = counters.iter().all(|key| value.get(key).is_some());
+        let mut catalog: Self = serde_json::from_value(value).map_err(io::Error::other)?;
+        if modern
+            && (!complete
+                || catalog.identity_high_water < 0
+                || catalog
+                    .tables
+                    .values()
+                    .any(|s| s.object_id > catalog.object_high_water))
+        {
+            return Err(io::Error::other(
+                "missing or invalid catalog high water mark",
+            ));
+        }
+        if catalog.tables.iter().any(|(table, schema)| {
+            !crate::protocol::valid_storage_name(table)
+                || schema
+                    .indexes
+                    .iter()
+                    .any(|i| !crate::protocol::valid_storage_name(&i.column))
+        }) {
+            return Err(io::Error::other("invalid catalog file name"));
+        }
         if catalog
             .tables
             .values()
@@ -156,17 +184,22 @@ impl Catalog {
     /// 写回文件
     pub fn save<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let pending = path.as_ref().with_extension("json.pending");
-        let mut file = std::fs::File::create(&pending)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(pending, &path)?;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?
-            .sync_all()
+        let path = path.as_ref();
+        let pending = path.with_extension("json.pending");
+        let mirror = path.with_extension("recovery.pending");
+        let system = path.ends_with("system/catalog.json");
+        write_pending(&pending, &bytes)?;
+        if system {
+            write_pending(&mirror, &bytes)?;
+            crate::page_wal::sync_parent(path)?;
+        }
+        std::fs::rename(pending, path)?;
+        crate::page_wal::sync_parent(path)?;
+        if system {
+            std::fs::rename(mirror, path.with_extension("recovery"))?;
+            crate::page_wal::sync_parent(path)?;
+        }
+        Ok(())
     }
 
     /// 一张表的 schema
@@ -179,9 +212,26 @@ impl Catalog {
         self.tables.keys().cloned().collect()
     }
 
+    /// 隐式建表也立即分配稳定编号
+    fn table_entry(&mut self, table: &str) -> io::Result<&mut TableSchema> {
+        if !self.tables.contains_key(table) {
+            let object_id = self.reserve_object_id()?;
+            self.tables.insert(
+                table.to_owned(),
+                TableSchema {
+                    object_id,
+                    ..Default::default()
+                },
+            );
+        }
+        self.tables
+            .get_mut(table)
+            .ok_or_else(|| io::Error::other("missing catalog table"))
+    }
+
     /// 按一行数据补列
     pub fn ensure_columns(&mut self, table: &str, row: &Row) -> io::Result<()> {
-        let entry = self.tables.entry(table.to_string()).or_default();
+        let entry = self.table_entry(table)?;
         add_missing_columns(entry, row)?;
         Ok(())
     }
@@ -245,7 +295,7 @@ impl Catalog {
     /// 记一次插入，返回列有没有变化
     pub fn record_insert(&mut self, table: &str, row: &Row) -> io::Result<bool> {
         let changed = {
-            let entry = self.tables.entry(table.to_string()).or_default();
+            let entry = self.table_entry(table)?;
             let changed = add_missing_columns(entry, row)?;
             entry.row_count += 1;
             changed
@@ -256,7 +306,9 @@ impl Catalog {
 
     /// 记一次删除：行数减少 + 更新列统计
     pub fn record_delete(&mut self, table: &str, rows: &[Row]) {
-        let entry = self.tables.entry(table.to_string()).or_default();
+        let Some(entry) = self.tables.get_mut(table) else {
+            return;
+        };
         entry.row_count = entry.row_count.saturating_sub(rows.len() as u64);
         let seen = self.seen.entry(table.to_string()).or_default();
         for r in rows {
@@ -292,7 +344,7 @@ impl Catalog {
     pub fn rebuild_stats(&mut self, table: &str, rows: &[Row]) -> io::Result<bool> {
         self.seen.remove(table);
         {
-            let entry = self.tables.entry(table.to_string()).or_default();
+            let entry = self.table_entry(table)?;
             entry.stats.clear();
             entry.row_count = 0;
             for row in rows {
@@ -677,4 +729,16 @@ fn hist_remove(stat: &mut ColumnStat, v: &serde_json::Value) {
 /// 文件代次仅允许空值或固定长度十六进制
 pub(crate) fn valid_generation(value: &str) -> bool {
     value.is_empty() || (value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// 写出并同步候选目录文件
+fn write_pending(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if path.is_symlink() {
+        return Err(io::Error::other(
+            "catalog temporary file cannot be a symbolic link",
+        ));
+    }
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }

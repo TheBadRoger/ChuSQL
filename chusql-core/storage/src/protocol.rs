@@ -281,7 +281,11 @@ pub enum Request {
     Compact {
         table: String,
     },
+    SchemaSnapshot {
+        table: String,
+    },
     ReplaceSchema {
+        checkpoint: Option<String>,
         table: String,
         columns: Vec<SchemaColumn>,
         rows: Vec<Row>,
@@ -349,6 +353,7 @@ impl Request {
     pub fn table(&self) -> Option<&str> {
         match self {
             Self::Scan { table, .. }
+            | Self::SchemaSnapshot { table }
             | Self::ScanShard { table, .. }
             | Self::ValidateWrite { table }
             | Self::Insert { table, .. }
@@ -469,6 +474,10 @@ pub enum Response {
     },
     Catalog {
         schemas: Vec<TableSchemaWire>,
+    },
+    SchemaSnapshot {
+        rows: Vec<Row>,
+        checkpoint: String,
     },
     DomainSnapshot {
         schemas: Vec<TableSchemaWire>,

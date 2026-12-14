@@ -544,14 +544,10 @@ alterTable ::
 alterTable db tbl change = case lookupTable db tbl of
     Left e -> pure (Left e)
     Right table -> do
-        rowsResult <- scan tbl
-        case rowsResult >>= mapM (orderRow (map fst (tableCols table))) of
-            Left e -> pure (Left e)
-            Right rows -> case change table{tableRows = rows} >>= checkAltered of
-                Left e -> pure (Left e)
-                Right (cols, newRows) -> do
-                    result <- replaceSchema tbl cols newRows
-                    pure (result >> Right [])
+        result <- alterRows tbl $ \old -> do
+            rows <- mapM (orderRow (map fst (tableCols table))) old
+            change table{tableRows = rows} >>= checkAltered
+        pure (result >> Right [])
   where
     -- \| 改完再统一查一遍约束
     checkAltered (cols, rows) = do
