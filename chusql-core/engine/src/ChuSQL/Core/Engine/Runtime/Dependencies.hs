@@ -120,6 +120,7 @@ children expression = case expression of
     NotEq a b -> [a, b]
     And a b -> [a, b]
     Or a b -> [a, b]
+    Cast _ a -> [a]
     Neg a -> [a]
     IsNull a -> [a]
     IsNotNull a -> [a]

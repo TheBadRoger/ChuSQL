@@ -518,6 +518,7 @@ exprTables expr = case expr of
     NotEq a b -> both a b
     And a b -> both a b
     Or a b -> both a b
+    Cast _ a -> exprTables a
     Neg a -> exprTables a
     IsNull a -> exprTables a
     IsNotNull a -> exprTables a

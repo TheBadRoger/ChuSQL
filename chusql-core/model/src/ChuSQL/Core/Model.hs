@@ -45,6 +45,12 @@ module ChuSQL.Core.Model (
     numericType,
     valueFits,
     coerceValue,
+    castValue,
+    decimalNumber,
+    decimalText,
+    decimalScale,
+    parseNumber,
+    restoreNumbers,
     canonicalValue,
     compareValue,
     valuesEqual,
@@ -59,7 +65,8 @@ import Data.Char (isDigit, isSpace, toLower)
 import Data.Hashable (Hashable (..))
 import Data.List (elemIndex, isPrefixOf, isSuffixOf, nub, stripPrefix)
 import Data.Maybe (fromMaybe, mapMaybe)
-import Data.Scientific (fromFloatDigits)
+import Data.Scientific (Scientific, FPFormat (Fixed), base10Exponent, coefficient, formatScientific, fromFloatDigits, normalize, scientific, toBoundedInteger)
+import Text.Read (readMaybe)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as TE
 import qualified Data.Text.Lazy as TL
@@ -390,6 +397,9 @@ valueFits CFloat (VInt _) = True
 valueFits CFloat (VFloat _) = True
 valueFits CDouble (VInt _) = True
 valueFits CDouble (VFloat _) = True
+valueFits CFloat VDecimal{} = True
+valueFits CDouble VDecimal{} = True
+valueFits CDecimal{} VDecimal{} = True
 valueFits CDecimal{} (VInt _) = True
 valueFits CDecimal{} (VFloat _) = True
 valueFits CStr (VStr _) = True
@@ -439,42 +449,103 @@ coerceValue t v = case t of
                 Right (VRuntime expected value)
             Nothing -> Left "runtime value type identity mismatch"
 
--- | 整数收进整型列
+-- | 用无界整数检查范围，避免转换前回绕
 toInt :: ColumnType -> Value -> Either String Value
-toInt _ (VInt n) = Right (VInt n)
-toInt t (VFloat d) = case properFraction d :: (Int, Double) of
-    (n, frac)
-        | frac == 0 -> Right (VInt n)
-        | otherwise -> Left ("cannot put a fractional number into " ++ typeLabel t)
-toInt t _ = Left ("cannot put this value into " ++ typeLabel t)
+toInt t value = case decimalNumber value of
+    Nothing -> Left ("cannot put this value into " ++ typeLabel t)
+    Just number
+        | number /= fromInteger whole -> Left ("cannot put a fractional number into " ++ typeLabel t)
+        | whole < negate limit || whole >= limit -> Left ("integer out of range for " ++ typeName t)
+        | otherwise -> Right (VInt (fromInteger whole))
+      where
+        whole = truncate number :: Integer
+  where
+    limit = case t of
+        CSmallInt -> 32768
+        CInt -> 2147483648
+        _ -> 9223372036854775808
 
--- | 数值收进浮点列
+-- | 数值收进有限浮点列
 toFloat :: ColumnType -> Value -> Either String Value
-toFloat _ (VInt n) = Right (VFloat (fromIntegral n))
-toFloat _ (VFloat d) = Right (VFloat d)
-toFloat t _ = Left ("cannot put this value into " ++ typeLabel t)
+toFloat t v = case decimalNumber v of
+    Just n | let d = realToFrac n, not (isInfinite d || isNaN d) -> Right (VFloat d)
+    _ -> Left ("cannot put this value into " ++ typeLabel t)
 
--- | 按十进制半值取偶舍入并保留整数精度
+-- | 将整数和有限浮点数转换为十进制
+decimalNumber :: Value -> Maybe Scientific
+decimalNumber (VInt n) = Just (fromIntegral n)
+decimalNumber (VDecimal n) = Just n
+decimalNumber (VFloat n) | not (isNaN n || isInfinite n) = Just (fromFloatDigits n)
+decimalNumber _ = Nothing
+
+-- | 读取十进制列及其领域的小数位数
+decimalScale :: ColumnType -> Maybe Int
+decimalScale (CDomain _ base) = decimalScale base
+decimalScale (CDecimal _ s) = Just s
+decimalScale _ = Nothing
+
+-- | 半值取偶后再检查总位数
 toDecimal :: Int -> Int -> Value -> Either String Value
 toDecimal p s v
     | p <= 0 || p > 308 || s < 0 || s > p = Left "invalid decimal precision or scale"
-    | otherwise = case v of
-        VInt n
-            | abs (toInteger n) >= 10 ^ (p - s) -> Left "decimal value exceeds precision"
-            | otherwise -> Right (VInt n)
-        VFloat d -> rounded d
-        _ -> Left ("cannot put this value into " ++ typeLabel (CDecimal p s))
+    | Just n <- decimalNumber v =
+        let scaled = round (toRational n * 10 ^ s)
+         in if abs scaled >= 10 ^ p
+                then Left "decimal value exceeds precision"
+                else Right (VDecimal (normalize (scientific scaled (-s))))
+    | otherwise = Left ("cannot put this value into " ++ typeLabel (CDecimal p s))
+
+-- | 普通十进制文本，整数不带小数点
+decimalText :: Scientific -> String
+decimalText n
+    | base10Exponent normalized >= 0 = formatScientific Fixed (Just 0) normalized
+    | otherwise = formatScientific Fixed Nothing normalized
   where
-    -- \| 缩放因子
-    scale = 10 ^ s :: Integer
-    -- \| 用十进制有理数舍入，最后恢复浮点表示
-    rounded d
-        | isNaN d || isInfinite d = Left "decimal value is not finite or exceeds precision"
-        | abs coefficient >= 10 ^ p = Left "decimal value exceeds precision"
-        | otherwise = Right (VFloat result)
+    normalized = normalize n
+
+-- | 在读取指数前限制位数，防止指数溢出
+parseNumber :: String -> Either String Scientific
+parseNumber text
+    | length text <= 1024
+    , all (\c -> isDigit c || c `elem` ".+-eE") text
+    , length (dropWhile (\c -> c /= 'e' && c /= 'E') text) <= 6
+    , Just n <- readMaybe text
+    , base10Exponent n >= -1024 && base10Exponent n <= 308
+    , abs (coefficient n) < 10 ^ (308 - base10Exponent n) = Right n
+    | otherwise = Left "invalid or out of range numeric literal"
+
+-- | 显式转换允许数值与文本互转
+castValue :: ColumnType -> Value -> Either String Value
+castValue _ VNull = Right VNull
+castValue target v = case v of
+    VStr text | numericType target -> parseNumber text >>= coerceValue target . VDecimal
+    VStr text | target == CBool -> case map toLower text of
+        "true" -> Right (VBool True)
+        "false" -> Right (VBool False)
+        _ -> Left "invalid boolean literal"
+    _ | typeClassOf target == TextClass -> case v of
+        VBool b -> put (if b then "true" else "false")
+        _ | Just n <- decimalNumber v -> put (decimalText n)
+        _ -> coerceValue target v
+    _ -> coerceValue target v
+  where
+    -- | 复用字符长度校验
+    put = coerceValue target . VStr
+
+-- | 根据列声明恢复 JSON 数字的运算类型
+restoreNumbers :: Database -> String -> [Row] -> [Row]
+restoreNumbers db name rows = case lookupTable db name of
+    Right table | not (null types) -> map (map restore) rows
       where
-        coefficient = round (toRational (fromFloatDigits d) * fromInteger scale) :: Integer
-        result = fromRational (toRational coefficient / fromInteger scale)
+        types = [(key, ty) | (key, column) <- tableCols table, let ty = columnType column, numericType ty, not (integerType ty)]
+        -- | 旧值按实际保存的十进制数位读取
+        restore pair@(key, v)
+            | Just ty <- lookup key types, Just n <- decimalNumber v =
+                case decimalScale ty of
+                    Just _ -> (key, VDecimal n)
+                    Nothing -> (key, VFloat (realToFrac n))
+            | otherwise = pair
+    _ -> rows
 
 -- | 字符串收进文本列
 toText :: ColumnType -> Value -> Either String Value
@@ -535,6 +606,7 @@ data Value
     = VNull
     | VInt Int
     | VFloat Double
+    | VDecimal Scientific
     | VStr String
     | VBool Bool
     | VEnum String [String] String
@@ -545,6 +617,9 @@ data Value
 canonicalValue :: Value -> Value
 canonicalValue (VFloat d)
     | wholeDouble d = VInt (truncate d)
+canonicalValue (VDecimal n)
+    | Just i <- toBoundedInteger n = VInt i
+    | let d = realToFrac n, not (isInfinite d), fromFloatDigits d == n = VFloat d
 canonicalValue v = v
 
 -- | 浮点是不是能精确折成整数的整值
@@ -557,6 +632,8 @@ wholeDouble d =
 
 -- | 值的全序：NULL 最小，数值跨类型比大小，异族按族的先后
 compareValue :: Value -> Value -> Ordering
+compareValue (VDecimal x) b | Just y <- decimalNumber b = compare x y
+compareValue a (VDecimal y) | Just x <- decimalNumber a = compare x y
 compareValue a b = case (canonicalValue a, canonicalValue b) of
     (VNull, VNull) -> EQ
     (VNull, _) -> LT
@@ -576,6 +653,7 @@ valueRank :: Value -> Int
 valueRank VNull = 0
 valueRank (VInt _) = 1
 valueRank (VFloat _) = 1
+valueRank VDecimal{} = 1
 valueRank (VStr _) = 2
 valueRank (VBool _) = 3
 valueRank VRuntime{} = 4
@@ -591,6 +669,7 @@ hashValue v = case canonicalValue v of
     VNull -> hashWithSalt 0 (0 :: Int)
     VInt n -> hashWithSalt 1 n
     VFloat d -> hashWithSalt 1 d
+    VDecimal d -> hashWithSalt 1 (coefficient (normalize d), base10Exponent (normalize d))
     VStr t -> hashWithSalt 2 t
     VBool b -> hashWithSalt 3 b
     VEnum name labels label -> hashWithSalt 5 (name, labels, label)
@@ -671,6 +750,7 @@ histogramOf values = case mapMaybe numericOf values of
 numericOf :: Value -> Maybe Double
 numericOf (VInt n) = Just (fromIntegral n)
 numericOf (VFloat d) = Just d
+numericOf (VDecimal n) = Just (realToFrac n)
 numericOf _ = Nothing
 
 -- | 每个桶里落了多少个值

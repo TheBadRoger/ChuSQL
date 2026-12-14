@@ -47,9 +47,9 @@ wireSpec :: Spec
 wireSpec = do
     describe "independent driver wire compatibility" $ do
         it "decodes core results without a shared model" $ do
-            let result = QueryResult ["large", "label"] [[VInt 9007199254740993, VStr "中文"]] 1 True (Just "demo")
+            let result = QueryResult ["large", "amount", "label"] [[VInt 9007199254740993, VDecimal 9007199254740993.125, VStr "中文"]] 1 True (Just "demo")
             Driver.decodeResponse (encodeResponse (RespResult result))
-                `shouldBe` Right (Driver.RespResult (DriverResult.QueryResult ["large", "label"] [[A.Number 9007199254740993, A.String "中文"]] 1 True (Just "demo")))
+                `shouldBe` Right (Driver.RespResult (DriverResult.QueryResult ["large", "amount", "label"] [[A.Number 9007199254740993, A.Number 9007199254740993.125, A.String "中文"]] 1 True (Just "demo")))
         it "preserves catalog identities and opaque defaults" $ do
             let column = SchemaColumn "id" "int" False (Just (VInt 1)) False True True Nothing
                 info = TableInfo "demo" [column] 0 ["id"] [] [] (Just (TableIdentity 9007199254740993 2)) (Just 3)

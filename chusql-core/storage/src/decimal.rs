@@ -3,6 +3,55 @@ use std::io;
 
 // 按已校验的 DECIMAL 参数舍入 JSON 数值，避免整数转浮点及二进制缩放。
 
+/// 去掉无效零，统一普通数字和指数形式
+fn parts(number: &Number) -> io::Result<(bool, Vec<u8>, i64)> {
+    let text = number.as_str();
+    let unsigned = text.trim_start_matches('-');
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => {
+            (mantissa, exponent.parse::<i32>().map_err(io::Error::other)?)
+        }
+        None => (unsigned, 0),
+    };
+    let fractional = mantissa.split_once('.').map_or(0, |(_, tail)| tail.len());
+    let mut digits: Vec<u8> = mantissa
+        .bytes()
+        .filter(|digit| *digit != b'.')
+        .skip_while(|&b| b == b'0')
+        .collect();
+    if digits.is_empty() {
+        return Ok((false, vec![b'0'], 0));
+    }
+    let mut shift = i64::from(exponent) - fractional as i64;
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+        shift += 1;
+    }
+    Ok((text.starts_with('-'), digits, shift))
+}
+
+/// 仅为精确的整值生成旧版整数索引键
+pub(crate) fn integer(number: &Number) -> Option<i64> {
+    if let Some(n) = number.as_i64() {
+        return Some(n);
+    }
+    let (negative, digits, shift) = parts(number).ok()?;
+    if shift < 0 || digits.len() as i64 + shift > 19 {
+        return None;
+    }
+    let magnitude =
+        std::str::from_utf8(&digits).ok()?.parse::<i128>().ok()? * 10_i128.pow(shift as u32);
+    i64::try_from(if negative { -magnitude } else { magnitude }).ok()
+}
+
+/// 非整值唯一锁保留全部数位，长度与整数键区分
+pub(crate) fn lock_key(number: &Number) -> Option<Vec<u8>> {
+    let (negative, mut digits, shift) = parts(number).ok()?;
+    digits.push(u8::from(negative));
+    digits.extend_from_slice(&shift.to_be_bytes());
+    Some(digits)
+}
+
 /// 十进制半值取偶，精度检查早于 JSON 重编码
 pub(crate) fn normalize(number: &Number, precision: usize, scale: usize) -> io::Result<Number> {
     let magnitude = number
@@ -15,23 +64,11 @@ pub(crate) fn normalize(number: &Number, precision: usize, scale: usize) -> io::
         }
         return Ok(number.clone());
     }
-    let text = number.to_string();
-    let negative = text.starts_with('-');
-    let unsigned = text.trim_start_matches('-');
-    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => {
-            (mantissa, exponent.parse::<i32>().map_err(io::Error::other)?)
-        }
-        None => (unsigned, 0),
-    };
-    let fractional = mantissa.split_once('.').map_or(0, |(_, tail)| tail.len());
-    let mut digits: Vec<u8> = mantissa.bytes().filter(|digit| *digit != b'.').collect();
-    let first = digits.iter().position(|digit| *digit != b'0');
-    let Some(first) = first else {
+    let (negative, mut digits, exponent) = parts(number)?;
+    if digits == b"0" {
         return Ok(Number::from(0));
-    };
-    digits.drain(..first);
-    let shift = i64::from(exponent) + scale as i64 - fractional as i64;
+    }
+    let shift = exponent + scale as i64;
     if shift >= 0 {
         if digits.len() as i64 + shift > precision as i64 {
             return Err(io::Error::other("decimal value exceeds precision"));
@@ -108,6 +145,37 @@ mod tests {
         for input in [99.995, -99.995, 100.0] {
             assert!(normalize(&Number::from_f64(input).unwrap(), 4, 2).is_err());
         }
+    }
+
+    /// 大数相邻分值不共享锁，也不误命中整数索引
+    #[test]
+    fn exact_decimal_keys_and_wide_rounding() {
+        let a = "9007199254740993.125".parse().unwrap();
+        let b = "9007199254740993.126".parse().unwrap();
+        let same = "90071992547409931250e-4".parse().unwrap();
+        assert_eq!(super::lock_key(&a), super::lock_key(&same));
+        assert_ne!(super::lock_key(&a), super::lock_key(&b));
+        assert_eq!(super::integer(&a), None);
+        assert_eq!(
+            super::integer(&"42.000000000000000001".parse().unwrap()),
+            None
+        );
+        assert_eq!(super::integer(&"42.00".parse().unwrap()), Some(42));
+        assert_eq!(
+            normalize(&a, 18, 2).unwrap().to_string(),
+            "9007199254740993.12"
+        );
+        assert_eq!(
+            normalize(&b, 18, 2).unwrap().to_string(),
+            "9007199254740993.13"
+        );
+        let wide = "123456789012345678901234567890.123456789";
+        assert_eq!(
+            normalize(&wide.parse().unwrap(), 39, 9)
+                .unwrap()
+                .to_string(),
+            wide
+        );
     }
 
     /// 大整数在补小数位后保持原始数值

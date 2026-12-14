@@ -16,6 +16,10 @@ import TestDatabase
 
 -- 写入、模式变更与约束。
 
+-- | 执行 SQL 并提取每行的值
+vals :: Database -> String -> Either String [[Value]]
+vals db input = fmap (map (map snd)) (parseStatement input >>= rowsOf . runStatement db)
+
 -- | 运行写入、模式变更与约束测试
 spec :: Spec
 spec = do
@@ -263,8 +267,6 @@ spec = do
     describe "ChuSQL.Core.Engine (NULL)" $ do
         -- rows：在给定库上跑 SQL 取结果行
         let rows db input = parseStatement input >>= rowsOf . runStatement db
-            -- vals：只取结果里的值
-            vals db input = fmap (map (map snd)) (rows db input)
             seeded = either (const testDB) fst (parseStatement "INSERT INTO users (id, name) VALUES (9, 'Nine')" >>= runStatement testDB)
 
         it "parses IS NULL and IS NOT NULL" $ do
@@ -297,20 +299,39 @@ spec = do
 
     describe "ChuSQL.Core.Engine (TYPES)" $ do
         it "checks rounded decimal precision, finite values and domains" $ do
-            coerceValue (CDecimal 4 2) (VFloat 99.994) `shouldBe` Right (VFloat 99.99)
+            coerceValue (CDecimal 4 2) (VFloat 99.994) `shouldBe` Right (VDecimal 99.99)
             mapM_
                 (\value -> coerceValue (CDecimal 4 2) value `shouldSatisfy` isLeft)
                 [VFloat 99.995, VFloat (-99.995), VInt 100, VFloat (0 / 0), VFloat (1 / 0)]
-            coerceValue (CDecimal 2 0) (VFloat 2.5) `shouldBe` Right (VFloat 2)
+            coerceValue (CDecimal 2 0) (VFloat 2.5) `shouldBe` Right (VDecimal 2)
             coerceValue (CDomain "amount" (CDecimal 4 2)) (VInt 100) `shouldSatisfy` isLeft
             coerceValue (CDecimal 309 0) (VInt 1) `shouldSatisfy` isLeft
         it "rounds decimal ties in base ten and keeps exact integer inputs" $ do
             mapM_
-                (\(input, expected) -> coerceValue (CDecimal 4 2) (VFloat input) `shouldBe` Right (VFloat expected))
+                (\(input, expected) -> coerceValue (CDecimal 4 2) (VFloat input) `shouldBe` Right (VDecimal expected))
                 [(0.545, 0.54), (0.555, 0.56), (-0.545, -0.54), (-0.555, -0.56)]
             mapM_
-                (\value -> coerceValue (CDecimal 21 2) (VInt value) `shouldBe` Right (VInt value))
+                (\value -> coerceValue (CDecimal 21 2) (VInt value) `shouldBe` Right (VDecimal (fromIntegral value)))
                 [9007199254740993, minBound, maxBound]
+        it "preserves decimal arithmetic, casts and ties beyond Double precision" $ do
+            vals testDB "SELECT 0.1 + 0.2 = 0.3, 123456789012345678901234567890.12 + 0.01, 0.1 * 0.2, 1.0 / 8"
+                `shouldBe` Right [[VBool True, VDecimal 123456789012345678901234567890.13, VDecimal 0.02, VDecimal 0.125]]
+            vals testDB "SELECT CAST(9007199254740993.125 AS DECIMAL(18,2)), CAST(-9007199254740993.135 AS NUMERIC(18,2)), CAST(NULL AS INT)"
+                `shouldBe` Right [[VDecimal 9007199254740993.12, VDecimal (-9007199254740993.14), VNull]]
+            vals testDB "SELECT CAST(CAST('9007199254740993.12' AS DECIMAL(18,2)) AS TEXT), CAST('是' AS CHAR)"
+                `shouldBe` Right [[VStr "9007199254740993.12", VStr "是"]]
+            vals testDB "SELECT CAST(SUM(CAST(id AS DECIMAL(8,2))) AS BIGINT) FROM users"
+                `shouldBe` Right [[VInt 6]]
+        it "checks integer widths and character limits without truncation" $ do
+            vals testDB "SELECT CAST(-32768 AS SMALLINT), CAST(2147483647 AS INT), CAST(-9223372036854775808 AS BIGINT), CAST('ab' AS CHAR(3))"
+                `shouldBe` Right [[VInt (-32768), VInt 2147483647, VInt minBound, VStr "ab"]]
+            mapM_
+                (\source -> vals testDB ("SELECT " ++ source) `shouldSatisfy` isLeft)
+                [ "CAST(32768 AS SMALLINT)", "CAST(-2147483649 AS INT)", "CAST(9223372036854775808 AS BIGINT)"
+                , "CAST(2.1 AS INT)", "CAST('中文' AS CHAR)", "CAST('1e99999999' AS DECIMAL)"
+                , "CAST(99.995 AS DECIMAL(4,2))", "CAST(NULL AS DECIMAL(2,3))", "CAST(1 AS missing)"
+                , "9223372036854775807 + 1", "1.0 / 0.0"
+                ]
         it "rejects invalid decimal definitions and overflowing defaults" $ do
             mapM_
                 (\query -> (parseStatement query >>= runStatement testDB) `shouldSatisfy` isLeft)
@@ -332,10 +353,8 @@ spec = do
                 , "WITH t AS (SELECT NULL AS n) SELECT t.n + 1 AS answer FROM t"
                 , "SELECT d.n + 1 AS answer FROM (SELECT x.n FROM (SELECT NULL AS n) x) d"
                 ]
-        -- vals：在给定库上跑 SQL 只取值
-        let vals db input = fmap (map (map snd)) (parseStatement input >>= rowsOf . runStatement db)
-            -- withTable：先建表，返回新库
-            withTable ddl = either (const testDB) fst (parseStatement ddl >>= runStatement testDB)
+        -- withTable：先建表，返回新库
+        let withTable ddl = either (const testDB) fst (parseStatement ddl >>= runStatement testDB)
 
         it "parses every column type" $ do
             parseStatement "CREATE TABLE t (a bigint, b smallint, c varchar(5), d char(2), e float, f double, g decimal(6,2), h date, i timestamp, j blob, k bool)"
@@ -358,8 +377,8 @@ spec = do
             fmap snd (domainSql [] ["CREATE TABLE t (a nope)"]) `shouldBe` Left "unknown domain: nope"
 
         it "reads and writes float literals" $ do
-            vals testDB "SELECT 1.5 + 1" `shouldBe` Right [[VFloat 2.5]]
-            vals testDB "SELECT 1 / 2, 1.0 / 2" `shouldBe` Right [[VInt 0, VFloat 0.5]]
+            vals testDB "SELECT 1.5 + 1" `shouldBe` Right [[VDecimal 2.5]]
+            vals testDB "SELECT 1 / 2, 1.0 / 2" `shouldBe` Right [[VInt 0, VDecimal 0.5]]
 
         it "stores dates, timestamps and blobs as validated strings" $ do
             let db = withTable "CREATE TABLE typed (id int, d date, ts timestamp, p blob)"
@@ -379,10 +398,8 @@ spec = do
                 `shouldSatisfy` isLeft
 
     describe "ChuSQL.Core.Engine (CONSTRAINTS)" $ do
-        -- vals：在给定库上跑 SQL 只取值
-        let vals db input = fmap (map (map snd)) (parseStatement input >>= rowsOf . runStatement db)
-            -- withTable：先建表，返回新库
-            withTable ddl = either (const testDB) fst (parseStatement ddl >>= runStatement testDB)
+        -- withTable：先建表，返回新库
+        let withTable ddl = either (const testDB) fst (parseStatement ddl >>= runStatement testDB)
             -- step：执行一条语句，失败就返回原库
             step db input = either (const db) fst (parseStatement input >>= runStatement db)
 
@@ -439,10 +456,8 @@ spec = do
                         `shouldSatisfy` either (isInfixOf "CHECK") (const False)
 
     describe "ChuSQL.Core.Engine (ALTER TABLE)" $ do
-        -- vals：在给定库上跑 SQL 只取值
-        let vals db input = fmap (map (map snd)) (parseStatement input >>= rowsOf . runStatement db)
-            -- run：在给定库上执行语句
-            run db input = parseStatement input >>= runStatement db
+        -- run：在给定库上执行语句
+        let run db input = parseStatement input >>= runStatement db
             -- withTable：先建表，返回新库
             withTable ddl = either (const testDB) fst (parseStatement ddl >>= runStatement testDB)
             -- step：执行一条语句，失败就返回原库

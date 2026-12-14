@@ -82,6 +82,7 @@ prefixRows mAlias = map (addPrefix mAlias)
 -- | 值 → 字面量
 valueLiteral :: Value -> Expr
 valueLiteral (VInt n) = LitInt n
+valueLiteral (VDecimal n) = LitDecimal n
 valueLiteral (VFloat d) = LitFloat d
 valueLiteral (VStr s) = LitStr s
 valueLiteral (VEnum name labels label) = EnumLiteral (CEnum name labels) label
@@ -301,7 +302,7 @@ probeIndexJoin db outer kind mAlias t ks rcols cond l = case lookup (ekLeft ks) 
                 Left e -> pure (Left e)
                 Right NoIndex -> pure (Right Nothing)
                 Right (IndexRows rows) -> do
-                    case orderedRows rcols (prefixRows mAlias rows) of
+                    case orderedRows rcols (prefixRows mAlias (restoreNumbers db t rows)) of
                         Left err -> pure (Left err)
                         Right ordered -> fmap (fmap Just) (joinRowsIn db outer kind rcols cond [l] ordered)
 
@@ -555,6 +556,7 @@ substSubqueries db e env = case e of
     Sub a b -> bin Sub a b
     Mul a b -> bin Mul a b
     Div a b -> bin Div a b
+    Cast ty a -> un (Cast ty) a
     Neg a -> un Neg a
     Gt a b -> bin Gt a b
     Lt a b -> bin Lt a b
@@ -656,19 +658,19 @@ evalNode db outer (BoundAggregate keys aggs op) = do
     pure (rows >>= evalAggregate free outer keys aggs)
 evalNode db _ (Scan mAlias tbl cols) = do
     res <- scanTable db tbl cols
-    pure (res >>= orderedRows (relOpCols db (Scan mAlias tbl cols)) . prefixRows mAlias)
+    pure (res >>= orderedRows (relOpCols db (Scan mAlias tbl cols)) . prefixRows mAlias . restoreNumbers db tbl)
 evalNode db outer (Lookup mAlias tbl col k) = do
     res <- lift (lookupByColumn tbl col k)
     case res of
         Left e -> pure (Left e)
         Right NoIndex -> scanFiltered db outer mAlias tbl (lookupCondition mAlias col k)
-        Right (IndexRows rows) -> pure (orderedRows (relOpCols db (Lookup mAlias tbl col k)) (prefixRows mAlias rows))
+        Right (IndexRows rows) -> pure (orderedRows (relOpCols db (Lookup mAlias tbl col k)) (prefixRows mAlias (restoreNumbers db tbl rows)))
 evalNode db outer (Range mAlias tbl col lo hi) = do
     res <- lift (scanRange tbl col lo hi)
     case res of
         Left e -> pure (Left e)
         Right Nothing -> scanFiltered db outer mAlias tbl (rangeCondition mAlias col lo hi)
-        Right (Just rows) -> pure (orderedRows (relOpCols db (Range mAlias tbl col lo hi)) (prefixRows mAlias rows))
+        Right (Just rows) -> pure (orderedRows (relOpCols db (Range mAlias tbl col lo hi)) (prefixRows mAlias (restoreNumbers db tbl rows)))
 evalNode db outer (Filter e op) = do
     rows <- evalRelOpIn db outer op
     case rows of
@@ -776,7 +778,7 @@ scanFiltered ::
 scanFiltered db outer mAlias tbl cond = do
     res <- scanTable db tbl Nothing
     pure $ do
-        rows <- res >>= orderedRows (relOpCols db (Scan mAlias tbl Nothing)) . prefixRows mAlias
+        rows <- res >>= orderedRows (relOpCols db (Scan mAlias tbl Nothing)) . prefixRows mAlias . restoreNumbers db tbl
         filterM (evalCondForRow cond . (++ outer)) rows
 
 -- | 行数到阈值才值得并行分片

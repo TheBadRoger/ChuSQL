@@ -15,7 +15,7 @@ import Control.Concurrent.MVar (modifyMVar_, newEmptyMVar, newMVar, putMVar, rea
 import Control.Exception (bracket_, finally)
 import Control.Monad ((>=>), replicateM_, void, when)
 import Data.Either (isLeft, isRight)
-import Data.List (isInfixOf, sortOn)
+import Data.List (intercalate, isInfixOf, sortOn)
 import GHC.IO.Encoding (getForeignEncoding, latin1, setForeignEncoding)
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory, renameFile)
 import System.FilePath ((</>))
@@ -222,17 +222,27 @@ spec = do
                         , "UPDATE decimal_inputs SET whole = whole + 1 WHERE id = 1"
                         , "CREATE TABLE decimal_wide (amount DECIMAL(23,2))"
                         , "INSERT INTO decimal_wide (amount) VALUES (1.23e19)"
+                        , "CREATE TABLE ledger (id INT, amount DECIMAL(32,3) UNIQUE)"
+                        , "INSERT INTO ledger (id, amount) VALUES (1, 9007199254740993.125), (2, 9007199254740993.126), (3, 123456789012345678901234.567)"
+                        , "CREATE INDEX ON ledger (amount)"
+                        , "CREATE TABLE cents (amount DECIMAL(6,2))"
+                        , "INSERT INTO cents (amount) VALUES " ++ intercalate "," (replicate 100 "(0.01)")
                         ]
                 closeConnection
                 openSessionIn (dataDir srv)
                 withServerEnv srv $ do
                     ipcSql "SELECT whole, rounded FROM decimal_inputs ORDER BY id"
                         `shouldReturn` Right
-                            [[("whole", VInt 9007199254740994), ("rounded", VFloat 0.54)], [("whole", VInt (-9007199254740993)), ("rounded", VFloat (-0.56))]]
+                            [[("whole", VDecimal 9007199254740994), ("rounded", VDecimal 0.54)], [("whole", VDecimal (-9007199254740993)), ("rounded", VDecimal (-0.56))]]
                     ipcSql "SELECT id FROM decimal_inputs WHERE whole = 9007199254740994"
                         `shouldReturn` Right [[("id", VInt 1)]]
+                    ipcSql "SELECT amount FROM ledger WHERE amount > 9007199254740993 ORDER BY id"
+                        `shouldReturn` Right [[("amount", VDecimal n)] | n <- [9007199254740993.125, 9007199254740993.126, 123456789012345678901234.567]]
+                    ipcSql "INSERT INTO ledger (id, amount) VALUES (4, 9007199254740993.1251)" >>= (`shouldSatisfy` isLeft)
+                    ipcSql "SELECT SUM(amount) AS total, AVG(amount) AS mean FROM cents"
+                        `shouldReturn` Right [[("total", VDecimal 1), ("mean", VDecimal 0.01)]]
                     ipcSql "SELECT amount FROM decimal_wide"
-                        `shouldReturn` Right [[("amount", VFloat 1.23e19)]]
+                        `shouldReturn` Right [[("amount", VDecimal 1.23e19)]]
 
         it "keeps enclosing scopes distinct through real storage" $ withTestDatabase $ do
             checkedSql "CREATE TABLE scope_far (id INT)" `shouldReturn` Right []

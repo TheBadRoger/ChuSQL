@@ -13,6 +13,7 @@ import ChuSQL.Core.Engine.Syntax.Parser (parseExpression)
 import ChuSQL.Core.Model
 import Control.Monad (void)
 import Data.Char (isAlphaNum, isAscii, toLower)
+import Data.Scientific (base10Exponent)
 import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub)
 
 -- 语义检查：表和列在不在、类型对不对，全部在执行前查。
@@ -161,6 +162,19 @@ inferExpr _ _ _ OuterColumnRef{} = Left "execution column cannot be used in sema
 inferExpr _ _ _ OuterColumnSlot{} = Left "execution column cannot be used in semantic input"
 inferExpr _ _ _ LitNull = Right InferNull
 inferExpr _ _ _ (LitInt _) = Right (InferType CInt)
+inferExpr _ _ _ (LitDecimal n) = Right (InferType (CDecimal 308 (min 308 (max 0 (negate (base10Exponent n))))))
+inferExpr db place env (Cast ty input) = do
+    checkTypeParameters ty
+    source <- inferExpr db place env input
+    case ty of
+        CDomain{} -> Left "CAST to a named type is not supported"
+        CRuntime{} -> Left "CAST to a runtime constructor is not supported"
+        _ -> case source of
+            InferNull -> Right (InferType ty)
+            InferType t
+                | assignable ty t || typeClassOf ty == TextClass
+                    || typeClassOf t == TextClass && (numericType ty || ty == CBool) -> Right (InferType ty)
+                | otherwise -> Left ("cannot cast " ++ typeName t ++ " to " ++ typeName ty)
 inferExpr _ _ _ (LitFloat _) = Right (InferType CFloat)
 inferExpr _ _ _ (EnumLiteral ty label) = coerceValue ty (VStr label) >> Right (InferType ty)
 inferExpr _ _ _ (TypedLiteral ty text) = coerceValue ty (VStr text) >> Right (InferType ty)
@@ -186,10 +200,10 @@ inferExpr db place env (BoundFunction fid tid arguments) = do
     if signatureId resolved == fid && signatureResult resolved == tid
         then InferType <$> sqlResultType tid
         else Left "bound function signature identity mismatch"
-inferExpr db place env (Add a b) = arithmetic db place env a b
-inferExpr db place env (Sub a b) = arithmetic db place env a b
-inferExpr db place env (Mul a b) = arithmetic db place env a b
-inferExpr db place env (Div a b) = arithmetic db place env a b
+inferExpr db place env (Add a b) = arithmetic max db place env a b
+inferExpr db place env (Sub a b) = arithmetic max db place env a b
+inferExpr db place env (Mul a b) = arithmetic (+) db place env a b
+inferExpr db place env (Div a b) = arithmetic (\_ _ -> 308) db place env a b
 inferExpr db place env (Neg a) = do
     t <- inferExpr db place env a
     case t of
@@ -217,6 +231,7 @@ inferExpr db place env (AvgOf a) = do
     case t of
         InferNull -> Right InferNull
         InferType x
+            | Just _ <- decimalScale x -> Right (InferType (CDecimal 308 308))
             | numericType x -> Right (InferType CFloat)
             | otherwise -> Left (place ++ ": AVG needs a number, got " ++ typeLabel x)
 inferExpr db place env (MinOf a) = aggregateArg db place env a >>= requireOrdering "MIN"
@@ -286,30 +301,34 @@ aggregateArg db place env a
     | hasAggregate a = Left (place ++ ": nested aggregates are not allowed")
     | otherwise = inferExpr db place env a
 
--- | 数值聚合的结果类型：整数进整数出，其它往浮点靠
+-- | 十进制求和保留小数位并放宽总位数
 numericResult :: String -> String -> InferredType -> Either String InferredType
 numericResult fn place t = case t of
     InferNull -> Right InferNull
     InferType x
+        | Just s <- decimalScale x -> Right (InferType (CDecimal 308 s))
         | numericType x -> Right (if integerType x then InferType x else InferType CFloat)
         | otherwise -> Left (place ++ ": " ++ fn ++ " needs a number, got " ++ typeLabel x)
 
--- | 算术结果：有小数就出小数，否则是整数
-arithResult :: InferredType -> InferredType -> InferredType
-arithResult InferNull _ = InferNull
-arithResult _ InferNull = InferNull
-arithResult (InferType a) (InferType b)
+-- | 结合运算符和两个操作数推导十进制位数
+arithResult :: (Int -> Int -> Int) -> InferredType -> InferredType -> InferredType
+arithResult scale (InferType a) (InferType b)
     | integerType a && integerType b = InferType CInt
+    | Just x <- digits a, Just y <- digits b = InferType (CDecimal 308 (min 308 (scale x y)))
     | otherwise = InferType CFloat
+  where
+    -- | 整数没有小数位，浮点参与时沿用浮点运算
+    digits t = if integerType t then Just 0 else decimalScale t
+arithResult _ _ _ = InferNull
 
 -- | 算术两边的类型检查
-arithmetic :: Database -> String -> Scope -> Expr -> Expr -> Either String InferredType
-arithmetic db place env a b = do
+arithmetic :: (Int -> Int -> Int) -> Database -> String -> Scope -> Expr -> Expr -> Either String InferredType
+arithmetic scale db place env a b = do
     ta <- inferExpr db place env a
     tb <- inferExpr db place env b
     let want = if any isFloatSide [ta, tb] then CFloat else CInt
     mapM_ (numericOperand place (InferType want) (InferType want)) [ta, tb]
-    Right (arithResult ta tb)
+    Right (arithResult scale ta tb)
   where
     -- \| 是不是浮点类型
     isFloatSide (InferType x) = numericType x && not (integerType x)
@@ -806,6 +825,7 @@ resolveExpr db env outer f e = case e of
     Sub a b -> binary Sub a b
     Mul a b -> binary Mul a b
     Div a b -> binary Div a b
+    Cast ty a -> Cast ty <$> resolveExpr db env outer f a
     Neg a -> Neg <$> resolveExpr db env outer f a
     Gt a b -> enumBinary Gt a b
     Lt a b -> enumBinary Lt a b

@@ -4,6 +4,8 @@ import ChuSQL.Core.Engine.Runtime.Functions (FunctionId)
 import ChuSQL.Core.Engine.Runtime.Types (RuntimeValue, TypeExpr, TypeId)
 import ChuSQL.Core.Model (Column (..), ColumnType, Value (..))
 
+import Data.Scientific (Scientific)
+
 -- 语法树：语句、数据来源、条件表达式、排序方向。
 
 -- | 领域的基础列属性及具名检查条件
@@ -151,6 +153,8 @@ data Expr
     | LitNull
     | LitInt Int
     | LitFloat Double
+    | LitDecimal Scientific
+    | Cast ColumnType Expr
     | LitStr String
     | LitBool Bool
     | LitDate String

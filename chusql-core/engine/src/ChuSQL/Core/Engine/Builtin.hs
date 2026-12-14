@@ -20,9 +20,10 @@ module ChuSQL.Core.Engine.Builtin (
 ) where
 
 import ChuSQL.Core.Engine.Syntax.AST (CompareOp (..), Expr (..))
-import ChuSQL.Core.Model (ColumnType (..), Value (..), compareValue, hasTypeCapability)
+import ChuSQL.Core.Model (ColumnType (..), Value (..), compareValue, decimalNumber, hasTypeCapability)
 import ChuSQL.Core.Runtime (TypeCapability (..), builtinTypes, validateValue)
 import Data.Char (toLower)
+import Data.Scientific (Scientific, base10Exponent, coefficient, normalize, scientific)
 
 -- 内置函数与运算符的唯一权威：名称解析和求值都只在这里实现一次。
 
@@ -64,8 +65,12 @@ invokeBuiltinOn builtin _ evaluate rows = go 0 (Right VNull) rows
     go count total [] = case builtin of
         BCount -> Right (VInt count)
         BAvg | count > 0 -> do
-            value <- total >>= numberOf
-            Right (VFloat (value / fromIntegral count))
+            value <- total
+            case value of
+                VDecimal n -> decimalDivide n (fromIntegral count)
+                _ -> do
+                    n <- numberOf value
+                    Right (VFloat (n / fromIntegral count))
         _ -> total
     go count total (row : rest) = do
         value <- evaluate row
@@ -77,6 +82,7 @@ invokeBuiltinOn builtin _ evaluate rows = go 0 (Right VNull) rows
                 size `seq` forceNumber next `seq` go size next rest
     -- | 数值字段立即求值，避免保留整条累加链
     forceNumber (Right (VInt n)) = n `seq` ()
+    forceNumber (Right (VDecimal n)) = coefficient n `seq` ()
     forceNumber (Right (VFloat n)) = n `seq` ()
     forceNumber _ = ()
     -- | 各聚合沿用原始输入顺序和数值规则
@@ -84,7 +90,7 @@ invokeBuiltinOn builtin _ evaluate rows = go 0 (Right VNull) rows
         BCount -> Right VNull
         BMin -> Right (if previous == VNull then value else lower previous value)
         BMax -> Right (if previous == VNull then value else higher previous value)
-        _ -> addValue (if previous == VNull then VInt 0 else previous) value
+        _ -> evalArith OpAdd (if previous == VNull then VInt 0 else previous) value
 
 -- | 聚合节点对应的内置函数；其余节点给 Nothing
 builtinOfExpr :: Expr -> Maybe Builtin
@@ -117,14 +123,6 @@ aggregateArg _ = Nothing
 -- | 只支持这几个聚合函数
 unsupportedAggregate :: String
 unsupportedAggregate = "only COUNT, SUM, AVG, MIN and MAX can be aggregated"
-
--- | 数值相加：整数配整数还是整数
-addValue :: Value -> Value -> Either String Value
-addValue (VInt a) (VInt b) = Right (VInt (a + b))
-addValue (VInt a) (VFloat b) = Right (VFloat (fromIntegral a + b))
-addValue (VFloat a) (VInt b) = Right (VFloat (a + fromIntegral b))
-addValue (VFloat a) (VFloat b) = Right (VFloat (a + b))
-addValue _ _ = Left "type error: expected two numbers"
 
 -- | 能当数用的值
 numberOf :: Value -> Either String Double
@@ -220,57 +218,64 @@ executeOperator op vs = case (op, vs) of
     (OpNe, [x, y]) -> compareValues EqCapability (/= EQ) x y
     (OpAnd, [x, y]) -> andValues x y
     (OpOr, [x, y]) -> orValues x y
-    (_, [x, y]) | Just a <- arithOf op -> evalArith a x y
+    (_, [x, y]) | op `elem` [OpAdd, OpSub, OpMul, OpDiv] -> evalArith op x y
     _ -> Left ("internal error: wrong operand count for operator " ++ operatorSymbol op)
 
 -- | 取负
 evalNeg :: Value -> Either String Value
 evalNeg VNull = Right VNull
-evalNeg (VInt n) = Right (VInt (negate n))
+evalNeg (VInt n) = checkedInteger (negate (toInteger n))
+evalNeg (VDecimal d) = Right (VDecimal (negate d))
 evalNeg (VFloat d) = Right (VFloat (negate d))
 evalNeg _ = Left "type error: expected a number"
 
--- | 整数算术与浮点算术成对出现
-data Arith = Arith
-    { arithInt :: Int -> Int -> Either String Int
-    , arithFloat :: Double -> Double -> Either String Double
-    }
+-- | 机器整数运算禁止回绕
+checkedInteger :: Integer -> Either String Value
+checkedInteger n
+    | n < toInteger (minBound :: Int) || n > toInteger (maxBound :: Int) = Left "integer arithmetic overflow"
+    | otherwise = Right (VInt (fromInteger n))
 
--- | 二元算术运算符对应的实现
-arithOf :: Operator -> Maybe Arith
-arithOf OpAdd = Just (Arith (\x y -> Right (x + y)) (\x y -> Right (x + y)))
-arithOf OpSub = Just (Arith (\x y -> Right (x - y)) (\x y -> Right (x - y)))
-arithOf OpMul = Just (Arith (\x y -> Right (x * y)) (\x y -> Right (x * y)))
-arithOf OpDiv = Just divArith
-arithOf _ = Nothing
+-- | 十进制除法与平均值统一在第 308 位取偶
+decimalDivide :: Scientific -> Scientific -> Either String Value
+decimalDivide _ 0 = Left "division by zero"
+decimalDivide x y = decimalResult (scientific scaled (-308))
+  where
+    scaled = round (toRational x * 10 ^ (308 :: Int) / toRational y)
 
--- | 一边是 NULL 就出 NULL，两边都是整数就出整数
-evalArith :: Arith -> Value -> Value -> Either String Value
+-- | 限制中间结果的整数位和小数位
+decimalResult :: Scientific -> Either String Value
+decimalResult n
+    | base10Exponent n < -308 = decimalDivide n 1
+    | abs n >= 10 ^ (308 :: Int) = Left "decimal value exceeds precision"
+    | otherwise = Right (VDecimal (normalize n))
+
+-- | 不经浮点数计算整数和十进制表达式
+evalArith :: Operator -> Value -> Value -> Either String Value
 evalArith _ VNull _ = Right VNull
 evalArith _ _ VNull = Right VNull
-evalArith ops (VInt x) (VInt y) = VInt <$> arithInt ops x y
-evalArith ops x y = case (asDouble x, asDouble y) of
-    (Just p, Just q) -> VFloat <$> arithFloat ops p q
-    _ -> Left "type error: expected two numbers"
-
--- | 整数除法向零截断，溢出返回错误；浮点除法不能除以零
-divArith :: Arith
-divArith = Arith intDiv floatDiv
+evalArith OpDiv (VInt x) (VInt y)
+    | y == 0 = Left "division by zero"
+    | x == minBound && y == -1 = Left "integer division overflow"
+    | otherwise = Right (VInt (x `quot` y))
+evalArith op (VInt x) (VInt y) = checkedInteger (combine op (toInteger x) (toInteger y))
+evalArith op x y
+    | Just a <- decimalNumber x, Just b <- decimalNumber y =
+        if floating x || floating y
+            then case (realToFrac a, realToFrac b) of
+                (_, 0) | op == OpDiv -> Left "division by zero"
+                (p, q) -> Right (VFloat (if op == OpDiv then p / q else combine op p q))
+            else if op == OpDiv then decimalDivide a b else decimalResult (combine op a b)
+    | otherwise = Left "type error: expected two numbers"
   where
-    -- \| 整数除法：除零与溢出都报错
-    intDiv _ 0 = Left "division by zero"
-    intDiv x y
-        | x == minBound && y == -1 = Left "integer division overflow"
-        | otherwise = Right (x `quot` y)
-    -- \| 浮点除法：不能除以零
-    floatDiv _ 0 = Left "division by zero"
-    floatDiv x y = Right (x / y)
+    -- | 混合运算中显式浮点数优先
+    floating VFloat{} = True
+    floating _ = False
 
--- | 能当数用的值
-asDouble :: Value -> Maybe Double
-asDouble (VInt n) = Just (fromIntegral n)
-asDouble (VFloat d) = Just d
-asDouble _ = Nothing
+-- | 三种表示共用加减乘规则
+combine :: Num n => Operator -> n -> n -> n
+combine OpAdd = (+)
+combine OpSub = (-)
+combine _ = (*)
 
 -- | 比较两个值：NULL 给 NULL，其余按全序比
 compareValues :: TypeCapability -> (Ordering -> Bool) -> Value -> Value -> Either String Value
@@ -281,6 +286,12 @@ compareValues capability rel x y
 
 -- | 两个值是否落在可以用全序比较的同一族里
 comparableValue :: TypeCapability -> Value -> Value -> Bool
+comparableValue _ VDecimal{} y = case decimalNumber y of
+    Just _ -> True
+    Nothing -> False
+comparableValue _ x VDecimal{} = case decimalNumber x of
+    Just _ -> True
+    Nothing -> False
 comparableValue _ (VInt _) (VFloat _) = True
 comparableValue _ (VFloat _) (VInt _) = True
 comparableValue _ (VInt _) (VInt _) = True

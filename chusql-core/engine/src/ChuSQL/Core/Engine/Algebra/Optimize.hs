@@ -10,7 +10,7 @@ import ChuSQL.Core.Engine.Syntax.AST (ColumnId, Expr (..), FromClause (..), Join
 import ChuSQL.Core.Model
 import Control.Monad (guard)
 import Data.List (nub)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 
 -- 查询优化：谓词下推、投影下推、常量折叠、扫描方式与连接顺序选择。
 
@@ -162,6 +162,7 @@ foldNode e
     | null (colsInExpr e) = case evalExpr e [] of
         Right VNull -> LitNull
         Right (VInt n) -> LitInt n
+        Right (VDecimal n) -> LitDecimal n
         Right (VFloat d) -> LitFloat d
         Right (VStr s) -> LitStr s
         Right (VEnum name labels label) -> EnumLiteral (CEnum name labels) label
@@ -176,6 +177,7 @@ foldConstants (Add a b) = foldNode (Add (foldConstants a) (foldConstants b))
 foldConstants (Sub a b) = foldNode (Sub (foldConstants a) (foldConstants b))
 foldConstants (Mul a b) = foldNode (Mul (foldConstants a) (foldConstants b))
 foldConstants (Div a b) = foldNode (Div (foldConstants a) (foldConstants b))
+foldConstants (Cast ty a) = foldNode (Cast ty (foldConstants a))
 foldConstants (Neg a) = foldNode (Neg (foldConstants a))
 foldConstants (BoundConstruct tid arguments) = BoundConstruct tid (map foldConstants arguments)
 foldConstants (BoundFunction fid tid arguments) = foldNode (BoundFunction fid tid (map foldConstants arguments))
@@ -236,6 +238,7 @@ safeKey :: Expr -> Bool
 safeKey Col{} = True
 safeKey LitNull = True
 safeKey LitInt{} = True
+safeKey LitDecimal{} = True
 safeKey LitFloat{} = True
 safeKey LitStr{} = True
 safeKey EnumLiteral{} = True
@@ -262,6 +265,9 @@ localKey columns reference a b
 scanAccess :: Database -> Maybe String -> String -> Expr -> Maybe RelOp
 scanAccess db alias table predicate = do
     (column, lower, upper) <- scanBounds db alias table predicate
+    -- 旧整数索引未记录带小数的行，不能用于十进制区间。
+    let scale = lookup table db >>= lookup column . tableCols >>= decimalScale . columnType
+    guard (isNothing scale)
     case (predicate, lower) of
         (Eq{}, Just (value, _)) -> do
             guard (worthLookup db table column)

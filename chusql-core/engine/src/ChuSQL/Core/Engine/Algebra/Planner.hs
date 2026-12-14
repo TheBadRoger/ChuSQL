@@ -47,6 +47,7 @@ rewriteAggs aggs e = case [label | (label, agg) <- aggs, agg == e] of
         Sub a b -> Sub (go a) (go b)
         Mul a b -> Mul (go a) (go b)
         Div a b -> Div (go a) (go b)
+        Cast ty a -> Cast ty (go a)
         Neg a -> Neg (go a)
         Gt a b -> Gt (go a) (go b)
         Lt a b -> Lt (go a) (go b)

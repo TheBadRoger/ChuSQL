@@ -24,6 +24,12 @@ spec = do
             compareValue (VInt 1) (VFloat 1.0) `shouldBe` EQ
             hash (VInt 1) `shouldBe` hash (VFloat 1.0)
             hashValue (VInt 1) `shouldBe` hashValue (VFloat 1.0)
+            hashValue (VDecimal 1.00) `shouldBe` hashValue (VInt 1)
+            hashValue (VDecimal 0.125) `shouldBe` hashValue (VFloat 0.125)
+            let a = VDecimal 9007199254740993.125
+                b = VDecimal 9007199254740993.126
+            compareValue a b `shouldBe` LT
+            valuesEqual a b `shouldBe` False
 
         it "keeps null, text and boolean in their own buckets" $ do
             hash VNull `shouldNotBe` hash (VInt 0)

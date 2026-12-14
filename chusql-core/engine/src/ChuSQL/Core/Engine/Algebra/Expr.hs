@@ -30,6 +30,8 @@ evalExpr (BoundFunction fid tid arguments) row =
     mapM (`evalExpr` row) arguments >>= invokeSQLFunction fid tid
 evalExpr LitNull _ = Right VNull
 evalExpr (LitInt n) _ = Right (VInt n)
+evalExpr (Cast ty a) row = evalExpr a row >>= castValue ty
+evalExpr (LitDecimal n) _ = Right (VDecimal n)
 evalExpr (LitFloat d) _ = Right (VFloat d)
 evalExpr (LitStr s) _ = Right (VStr s)
 evalExpr (LitBool b) _ = Right (VBool b)
@@ -93,6 +95,7 @@ colsInExpr (Add a b) = colsInExpr a ++ colsInExpr b
 colsInExpr (Sub a b) = colsInExpr a ++ colsInExpr b
 colsInExpr (Mul a b) = colsInExpr a ++ colsInExpr b
 colsInExpr (Div a b) = colsInExpr a ++ colsInExpr b
+colsInExpr (Cast _ a) = colsInExpr a
 colsInExpr (Neg a) = colsInExpr a
 colsInExpr (Gt a b) = colsInExpr a ++ colsInExpr b
 colsInExpr (Lt a b) = colsInExpr a ++ colsInExpr b
@@ -131,6 +134,7 @@ hasBoundColumns expression = case expression of
     Sub a b -> both a b
     Mul a b -> both a b
     Div a b -> both a b
+    Cast _ a -> hasBoundColumns a
     Neg a -> hasBoundColumns a
     Gt a b -> both a b
     Lt a b -> both a b
@@ -188,6 +192,7 @@ subqueryReferences references e = case e of
     Sub a b -> both a b
     Mul a b -> both a b
     Div a b -> both a b
+    Cast _ a -> collect a
     Neg a -> collect a
     Gt a b -> both a b
     Lt a b -> both a b
@@ -211,7 +216,7 @@ subqueryReferences references e = case e of
     -- \| 两个子表达式的外层列拼起来
     both a b = collect a ++ collect b
 
--- | 表达式里有没有除法（除法可能报错，不能提前或延后求值）
+-- | 识别可能因除法、溢出或转换而报错的表达式
 hasDivision :: Expr -> Bool
 hasDivision e = case e of
     Construct _ arguments -> any hasDivision arguments
@@ -219,10 +224,16 @@ hasDivision e = case e of
     FunctionCall _ arguments -> any hasDivision arguments
     BoundFunction _ _ arguments -> any hasDivision arguments
     Div _ _ -> True
-    Neg a -> hasDivision a
-    Add a b -> both a b
-    Sub a b -> both a b
-    Mul a b -> both a b
+    Cast _ _ -> True
+    Neg LitInt{} -> False
+    Neg _ -> True
+    Add{} -> True
+    Sub{} -> True
+    Mul{} -> True
+    IsNull a -> hasDivision a
+    IsNotNull a -> hasDivision a
+    InList a xs _ -> any hasDivision (a : xs)
+    InSub a _ _ -> hasDivision a
     Gt a b -> both a b
     Lt a b -> both a b
     Eq a b -> both a b
@@ -234,7 +245,7 @@ hasDivision e = case e of
     QuantCmp _ a _ _ -> hasDivision a
     _ -> False
   where
-    -- \| 两个子表达式里任意一个有除法
+    -- | 保留两侧错误的求值顺序
     both a b = hasDivision a || hasDivision b
 
 -- | 表达式里有没有子查询
@@ -253,6 +264,7 @@ hasSubquery e = case e of
     Sub a b -> both a b
     Mul a b -> both a b
     Div a b -> both a b
+    Cast _ a -> hasSubquery a
     Neg a -> hasSubquery a
     Gt a b -> both a b
     Lt a b -> both a b
@@ -294,6 +306,7 @@ aggregatesIn e = case e of
     Sub a b -> both a b
     Mul a b -> both a b
     Div a b -> both a b
+    Cast _ a -> aggregatesIn a
     Neg a -> aggregatesIn a
     Gt a b -> both a b
     Lt a b -> both a b
@@ -330,6 +343,7 @@ bareColumns e = case e of
     Sub a b -> both a b
     Mul a b -> both a b
     Div a b -> both a b
+    Cast _ a -> bareColumns a
     Neg a -> bareColumns a
     Gt a b -> both a b
     Lt a b -> both a b

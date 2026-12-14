@@ -158,7 +158,7 @@ executeWriteActionM _ (InsertAction target plan rows) = do
             pure (result >> Right [])
 executeWriteActionM catalog (UpdateAction target (UpdatePlan columns assignments condition checks constraints)) = do
     current <- scan target
-    case current >>= mapM (orderRow columns) of
+    case current >>= mapM (orderRow columns) . restoreNumbers catalog target of
         Left err -> pure (Left err)
         Right rows -> do
             updated <- mapM (updateRowM catalog checks condition assignments) rows
@@ -169,7 +169,7 @@ executeWriteActionM catalog (UpdateAction target (UpdatePlan columns assignments
                     pure (result >> Right [])
 executeWriteActionM catalog (DeleteAction target columns condition) = do
     current <- scan target
-    case current >>= mapM (orderRow columns) of
+    case current >>= mapM (orderRow columns) . restoreNumbers catalog target of
         Left err -> pure (Left err)
         Right rows -> do
             split <- splitByConditionM catalog condition rows
@@ -322,7 +322,7 @@ bindInsertTargets columns targets = do
     layout = columnLayout (map fst columns)
 
 -- | 按绑定槽位和列定义补出一行
-buildRow :: [BoundInsertColumn] -> Maybe (String, Column) -> Int -> [Value] -> Either String (Row, Int)
+buildRow :: [BoundInsertColumn] -> Maybe (String, Column) -> Integer -> [Value] -> Either String (Row, Integer)
 buildRow layout auto counter vals = go layout counter []
   where
     provided = HM.fromList (zip [0 :: Int ..] vals)
@@ -338,7 +338,7 @@ buildRow layout auto counter vals = go layout counter []
         | Just (autoName, _) <- auto
         , name == autoName
         , maybe True (== VNull) supplied =
-            Right (VInt c, c + 1)
+            Right (VDecimal (fromInteger c), c + 1)
         | Just v <- supplied = Right (v, bump name c v)
         | Just d <- columnDefault col = Right (d, c)
         | columnNullable col = Right (VNull, c)
@@ -351,9 +351,8 @@ buildRow layout auto counter vals = go layout counter []
         | otherwise = c
 
 -- | 取自增值，不是整数就当 0
-valueInt :: Value -> Int
-valueInt (VInt n) = n
-valueInt _ = 0
+valueInt :: Value -> Integer
+valueInt = maybe 0 truncate . decimalNumber
 
 -- | 自增列（至多一个）
 autoColumn :: Table -> Maybe (String, Column)
@@ -362,11 +361,11 @@ autoColumn table = case [(n, c) | (n, c) <- tableCols table, columnAutoIncrement
     [] -> Nothing
 
 -- | 下一个自增值
-autoStart :: Maybe (String, Column) -> [Row] -> Int
+autoStart :: Maybe (String, Column) -> [Row] -> Integer
 autoStart Nothing _ = 1
 autoStart (Just (name, _)) rows = case [n | r <- rows, Just (VInt n) <- [lookup name r]] of
     [] -> 1
-    ns -> maximum ns + 1
+    ns -> toInteger (maximum ns) + 1
 
 -- | 一次解析出来的 CHECK 条件
 data CheckPlan = CheckPlan [String] [(String, Expr)] [(String, Int, Expr)]

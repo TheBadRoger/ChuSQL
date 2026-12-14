@@ -71,6 +71,7 @@ invokeSQLFunction fid expected values = do
 -- | 转换现有 SQL 标量值
 runtimeValue :: Value -> Either String RuntimeValue
 runtimeValue (VInt n) = Right (RInt n)
+runtimeValue (VDecimal n) = Right (RDouble (realToFrac n))
 runtimeValue (VFloat n) = Right (RDouble n)
 runtimeValue (VBool b) = Right (RBool b)
 runtimeValue (VStr text) = Right (RString text)

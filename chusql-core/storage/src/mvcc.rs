@@ -295,9 +295,7 @@ fn unique_key(row: &Row, column: &str) -> Option<Vec<u8>> {
     }
     match value {
         serde_json::Value::Bool(value) => Some(vec![b'b', u8::from(*value)]),
-        serde_json::Value::Number(value) => value
-            .as_f64()
-            .map(|n| [vec![b'f'], n.to_bits().to_be_bytes().to_vec()].concat()),
+        serde_json::Value::Number(value) => crate::decimal::lock_key(value),
         _ => None,
     }
 }

@@ -145,6 +145,7 @@ bindLayoutSlots lower layout outer expression = case expression of
     Sub a b -> binary Sub a b
     Mul a b -> binary Mul a b
     Div a b -> binary Div a b
+    Cast ty a -> Cast ty <$> bind a
     Neg a -> Neg <$> bind a
     Gt a b -> binary Gt a b
     Lt a b -> binary Lt a b

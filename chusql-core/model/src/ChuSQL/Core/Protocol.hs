@@ -26,7 +26,7 @@ import qualified Data.Aeson.KeyMap as KM
 import Data.Aeson.Types (Parser)
 import Data.Bifunctor (first)
 import Data.Char (isDigit)
-import Data.Scientific (base10Exponent, coefficient, floatingOrInteger, fromFloatDigits)
+import Data.Scientific (base10Exponent, coefficient, floatingOrInteger, fromFloatDigits, toBoundedInteger)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Word (Word64)
@@ -68,7 +68,7 @@ instance FromJSON SchemaColumn where
         t <- o .: "ty"
         nullable <- o .:? "nullable" .!= True
         defJson <- o .:? "default"
-        def <- mapM valueFromJSON defJson
+        def <- mapM storedValue defJson
         auto <- o .:? "auto_increment" .!= False
         pk <- o .:? "primary_key" .!= False
         uniq <- o .:? "unique" .!= False
@@ -505,6 +505,7 @@ instance FromJSON Response where
 valueToJSON :: Value -> A.Value
 valueToJSON VNull = A.Null
 valueToJSON (VInt n) = A.Number (fromIntegral n)
+valueToJSON (VDecimal n) = A.Number n
 valueToJSON (VFloat d) = A.Number (fromFloatDigits d)
 valueToJSON (VStr s) = A.String (T.pack s)
 valueToJSON (VBool b) = A.Bool b
@@ -529,7 +530,8 @@ valueFromJSON (A.Number n)
   where
     -- \| 浮点形式的数值须能表示为有限 Double
     finiteFloat = case floatingOrInteger n :: Either Double Integer of
-        Left d | not (isNaN d || isInfinite d) -> pure (VFloat d)
+        Left d | not (isNaN d || isInfinite d) ->
+            if fromFloatDigits d == n then pure (VFloat d) else storedValue (A.Number n)
         Right i
             | let d = fromInteger i
             , not (isNaN d || isInfinite d) -> pure (VFloat d)
@@ -553,13 +555,22 @@ rowToJSON :: Row -> A.Value
 rowToJSON r =
     A.Object (KM.fromList [(K.fromString k, valueToJSON v) | (k, v) <- r])
 
+-- | 存储行和默认值保留原始数字，列声明决定运算类型
+storedValue :: A.Value -> Parser Value
+storedValue (A.Number n)
+    | base10Exponent n < -1024 || base10Exponent n > 308 = fail "numeric exponent out of range"
+    | Just i <- toBoundedInteger n = pure (VInt i)
+    | abs (coefficient n) >= 10 ^ (309 - base10Exponent n) = fail "numeric value out of range"
+    | otherwise = pure (VDecimal n)
+storedValue value = valueFromJSON value
+
 -- | JSON 解回一行
 rowFromJSON :: A.Value -> Parser Row
 rowFromJSON (A.Object o) = mapM toPair (KM.toList o)
   where
     -- \| 键值对解成一个字段
     toPair (k, v) = do
-        val <- valueFromJSON v
+        val <- storedValue v
         pure (K.toString k, val)
 rowFromJSON _ = fail "row must be a JSON object"
 
@@ -579,7 +590,7 @@ instance FromJSON QueryResult where
         cols <- o .: "columns"
         rows <- o .: "rows"
         QueryResult cols
-            <$> mapM (mapM valueFromJSON) rows
+            <$> mapM (mapM storedValue) rows
             <*> o .:? "rowCount" .!= 0
             <*> o .:? "truncated" .!= False
             <*> o .:? "database"

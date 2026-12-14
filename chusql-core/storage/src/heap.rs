@@ -25,6 +25,7 @@ pub(crate) fn charge_row(budget: &mut Option<usize>, row: &Row) -> io::Result<()
     // 类型解码后仍由执行器按实际的逻辑值计量。
     let bytes = row.values().fold(32usize, |sum, value| {
         let extra = match value {
+            serde_json::Value::Number(n) if !n.is_i64() => n.as_str().len(),
             serde_json::Value::String(text) => text.chars().count().saturating_mul(32),
             serde_json::Value::Array(_) | serde_json::Value::Object(_) => value.to_string().len(),
             _ => 0,
@@ -103,16 +104,7 @@ fn unpack_position(v: u64) -> (PageId, u16) {
 
 /// 数值里取整数，整值浮点折成整数
 pub(crate) fn scalar_int(v: &serde_json::Value) -> Option<i64> {
-    match v {
-        serde_json::Value::Number(n) => n.as_i64().or_else(|| {
-            let f = n.as_f64()?;
-            if f.fract() != 0.0 || f.abs() > 9_007_199_254_740_992.0 {
-                return None;
-            }
-            Some(f as i64)
-        }),
-        _ => None,
-    }
+    v.as_number().and_then(crate::decimal::integer)
 }
 
 /// 取行里某一列的整数值（不是整数就没有）

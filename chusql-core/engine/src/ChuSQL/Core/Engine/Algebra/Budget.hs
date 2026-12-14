@@ -38,6 +38,7 @@ textBytes text = 32 * length text
 
 -- | 计入枚举与嵌套值的动态载荷
 valueBytes :: Value -> Int
+valueBytes VDecimal{} = 176
 valueBytes (VStr s) = 16 + textBytes s
 valueBytes (VEnum _ _ s) = 32 + textBytes s
 valueBytes (VRuntime _ value) = 24 + runtimeBytes value

@@ -12,7 +12,7 @@ module ChuSQL.CLI.Format (
     displayValue,
 ) where
 
-import ChuSQL.Core.Model (Value (..))
+import ChuSQL.Core.Model (Value (..), decimalText)
 import ChuSQL.Core.Protocol (valueFromJSON)
 import ChuSQL.Driver.Result (QueryResult (..))
 import Data.Aeson.Types (parseEither)
@@ -119,6 +119,7 @@ displayValue value = case parseEither valueFromJSON value of
 displayCoreValue :: Value -> Text
 displayCoreValue VNull = "NULL"
 displayCoreValue (VInt n) = T.pack (show n)
+displayCoreValue (VDecimal n) = T.pack (decimalText n)
 displayCoreValue (VFloat d) = T.pack (show d)
 displayCoreValue (VStr s) = T.pack s
 displayCoreValue (VEnum _ _ label) = T.pack label

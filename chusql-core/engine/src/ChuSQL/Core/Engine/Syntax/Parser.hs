@@ -1,18 +1,20 @@
 {-# LANGUAGE ImportQualifiedPost #-}
 {-# LANGUAGE TupleSections #-}
+{-# LANGUAGE LambdaCase #-}
 
 module ChuSQL.Core.Engine.Syntax.Parser (parseStatement, parseExpression) where
 
 import ChuSQL.Core.Engine.Builtin (Builtin (..), builtinName, builtinNames, builtinNode, compareNode)
 import ChuSQL.Core.Engine.Runtime.Types
 import ChuSQL.Core.Engine.Syntax.AST
-import ChuSQL.Core.Model (Column (..), ColumnType (..), ScalarType (..), Value (..), parseColumnType, plainColumn, scalarTypes, validEnumLabels)
+import ChuSQL.Core.Model (Column (..), ColumnType (..), ScalarType (..), Value (..), parseColumnType, parseNumber, plainColumn, scalarTypes, validEnumLabels)
 import Control.Monad (void)
 import Control.Monad.Combinators.Expr (Operator (..), makeExprParser)
-import Data.Char (isAlpha, isAlphaNum, isHexDigit, isSpace, toLower, toUpper)
+import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit, isSpace, toLower, toUpper)
 import Data.Functor (($>))
 import Data.List (intercalate, isInfixOf)
 import Data.Maybe (fromMaybe)
+import Data.Scientific (toBoundedInteger)
 import Data.Void (Void)
 import Text.Megaparsec
 import Text.Megaparsec.Char
@@ -57,11 +59,34 @@ isIdentChar ch = isAlphaNum ch || ch == '_'
 
 -- | 读一个整数
 integer :: Parser Int
-integer = lexeme Lxr.decimal
+integer = lexeme $ do
+    n <- Lxr.decimal
+    if n > toInteger (maxBound :: Int) then fail "integer out of range" else pure (fromInteger n)
 
--- | 读一个浮点数（必须有小数点或指数）
-floatLit :: Parser Double
-floatLit = lexeme Lxr.float
+-- | 精确读取数字，超出机器整数的字面量走十进制
+numericLiteral :: Parser Value
+numericLiteral = lexeme $ do
+    (text, _) <- match Lxr.scientific
+    number <- either fail pure (parseNumber text)
+    pure $ case toBoundedInteger number of
+        Just n | all isDigit text -> VInt n
+        _ -> VDecimal number
+
+-- | 保留整数除法和小数字面量的区别
+numericExpr :: Parser Expr
+numericExpr = numericLiteral >>= \case
+    VInt n -> pure (LitInt n)
+    VDecimal n -> pure (LitDecimal n)
+    _ -> fail "expected a number"
+
+-- | 解析显式类型转换
+castExpr :: Parser Expr
+castExpr = do
+    keyword "cast"
+    between (symbol "(") (symbol ")") $ do
+        input <- expr
+        target <- keyword "as" *> columnTypeP
+        pure (Cast target input)
 
 -- | 读一个字符串字面量
 stringLit :: Parser String
@@ -168,8 +193,8 @@ atom =
         , try (LitTimestamp <$> (keyword "timestamp" *> stringLit))
         , try (do kind <- choice [keyword name $> kind | (name, kind) <- scalarTypes]; TypedLiteral (CScalar kind) <$> stringLit)
         , try (LitBlob <$> blobLit)
-        , LitFloat <$> try floatLit
-        , LitInt <$> integer
+        , numericExpr
+        , try castExpr
         , LitStr <$> stringLit
         , try aggregateCall
         , try constructorCall
@@ -261,9 +286,13 @@ literalValue =
         [ VNull <$ keyword "null"
         , VBool True <$ keyword "TRUE"
         , VBool False <$ keyword "FALSE"
-        , try (symbol "-" *> (VFloat . negate <$> try floatLit <|> VInt . negate <$> integer))
-        , try (VFloat <$> floatLit)
-        , VInt <$> integer
+        , do
+            negative <- optional (symbol "-")
+            value <- numericLiteral
+            pure $ case (negative, value) of
+                (Just _, VInt n) -> VInt (negate n)
+                (Just _, VDecimal n) -> VDecimal (negate n)
+                _ -> value
         , VStr <$> stringLit
         ]
 
@@ -911,6 +940,7 @@ expandExpr env e = case e of
     NotEq a b -> NotEq <$> go a <*> go b
     And a b -> And <$> go a <*> go b
     Or a b -> Or <$> go a <*> go b
+    Cast ty a -> Cast ty <$> go a
     Neg a -> Neg <$> go a
     IsNull a -> IsNull <$> go a
     IsNotNull a -> IsNotNull <$> go a
