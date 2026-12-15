@@ -33,7 +33,7 @@ spec = do
                     ]
                 db = [("users", users{tableRows = leftRows, tableCols = [("id", TInt)]}), ("orders", orders{tableRows = rightRows, tableCols = [("user_id", TInt), ("id", TInt)]})]
                 -- \| 派生右表直接覆盖哈希连接路径
-                plan kind = Join kind (Scan (Just "u") "users" Nothing) (Derived (Just "o") (Scan Nothing "orders" Nothing)) (Eq (Col "u.id") (Col "o.user_id"))
+                plan kind = Join kind (Scan (Just "u") "users" Nothing) (Derived Automatic (Just "o") (Scan Nothing "orders" Nothing)) (Eq (Col "u.id") (Col "o.user_id"))
                 -- \| 构造预期输出行
                 output key other position = [("u.id", key), ("o.user_id", other), ("o.id", position)]
                 ones = [output (VInt 1) other (VInt position) | (other, position) <- [(VInt 1, 1), (VFloat 1, 3), (VInt 1, 6)]]
@@ -326,9 +326,14 @@ spec = do
                 , "SELECT name FROM users WHERE id NOT IN (SELECT user_id FROM orders)"
                 , "SELECT o.product FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id)"
                 , "SELECT o.product FROM orders o WHERE NOT EXISTS (SELECT 1 FROM users u WHERE o.user_id = u.id)"
+                , "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.id > 1)"
+                , "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.product = 'Book' AND u.id = o.user_id)"
                 ]
             let (_, scans) = countedRun "SELECT o.product FROM orders o WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = o.user_id)"
             scanTimes "users" scans `shouldBe` 1
+            let (matched, filtered) = countedRun "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.id > 1)"
+            fmap (map (map snd)) matched `shouldBe` Right [[VInt 1], [VInt 2]]
+            scanTimes "orders" filtered `shouldBe` 1
 
         it "keeps complex correlation and risky left keys on the original path" $ do
             mapM_
@@ -336,6 +341,8 @@ spec = do
                 [ "SELECT name FROM users WHERE 1 / (id - 1) IN (SELECT id FROM orders)"
                 , "SELECT u.name FROM users u WHERE EXISTS (SELECT 1 / 0 FROM orders o WHERE o.user_id = u.id)"
                 , "SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id > u.id)"
+                , "SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND 1 / o.id > 0)"
+                , "SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.id > u.id)"
                 , "SELECT u.name FROM users u WHERE EXISTS (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id)"
                 ]
             sameResultAsUnoptimized "SELECT u.name FROM users u WHERE EXISTS (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id)"
@@ -464,6 +471,18 @@ spec = do
             fmap (map (map snd)) result `shouldBe` Right [[VStr "Alice", VStr "Alice"], [VStr "Bob", VStr "Bob"], [VStr "Carol", VStr "Carol"]]
             scanTimes "users" scans `shouldBe` 1
             sameResultAsUnoptimized query
+
+        it "honours explicit CTE reuse across aliases with different projections" $ do
+            -- | 两个别名所需的输出列不同
+            let query mode = countedRun ("WITH t AS " ++ mode ++ " (SELECT id, name FROM users) SELECT a.name FROM t a JOIN t b ON a.id = b.id")
+                (shared, once) = query "MATERIALIZED"
+                (inline, twice) = query "NOT MATERIALIZED"
+            fmap (map (map snd)) shared `shouldBe` Right [[VStr name] | name <- ["Alice", "Bob", "Carol"]]
+            inline `shouldBe` shared
+            scanTimes "users" once `shouldBe` 1
+            scanTimes "users" twice `shouldBe` 2
+            let (_, repeated) = countedRun "WITH t AS NOT MATERIALIZED (SELECT id FROM users) SELECT a.id FROM t a JOIN t b ON a.id = b.id"
+            scanTimes "users" repeated `shouldBe` 2
 
         it "materializes repeated derived bodies and preserves duplicate rows" $ do
             let query = "SELECT a.user_id, b.user_id FROM (SELECT user_id FROM orders) a JOIN (SELECT user_id FROM orders) b ON a.user_id = b.user_id"

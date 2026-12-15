@@ -30,6 +30,8 @@ WITH active AS (SELECT id, name FROM users WHERE age > 18)
 SELECT name FROM active ORDER BY name;
 ```
 
+同一条查询多次引用只读 CTE 时，执行计划相同的引用默认可以复用结果。写成 `WITH active AS MATERIALIZED (...)`，首次使用时会保存完整结果，供本条语句的后续引用读取，占用查询内存预算。写成 `WITH active AS NOT MATERIALIZED (...)`，各处引用分别执行，可以各自只读所需的列。
+
 比较遇到 NULL 时结果为 NULL，WHERE 仅保留 TRUE。空子查询的 ANY 为 FALSE、ALL 为 TRUE；使用 NOT IN 时注意右侧 NULL 会影响筛选结果。
 
 ### 写入

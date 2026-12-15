@@ -2,14 +2,14 @@ module ChuSQL.Core.Engine.Algebra.Optimize (optimize, pushProject, scanBounds) w
 
 import ChuSQL.Core.Engine.Algebra.Columns (columnLayout, columnsWithin, requiredColumns, resolveColumnIdentity)
 import ChuSQL.Core.Engine.Algebra.Cost (indexCheaper, pointRows, rangeRows, tableMetaOf)
-import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, evalExpr, hasDivision)
+import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, evalExpr, hasDivision, hasSubquery)
 import ChuSQL.Core.Engine.Algebra.JoinOrder (reorderJoins)
 import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), SemiKind (..), hasBoundPlanColumns, relOpCols, relOpLayout)
 import ChuSQL.Core.Engine.Algebra.Planner (translate)
-import ChuSQL.Core.Engine.Syntax.AST (ColumnId, Expr (..), FromClause (..), JoinKind (..), Statement (..), Subquery (..))
+import ChuSQL.Core.Engine.Syntax.AST (ColumnId, Expr (..), FromClause (..), JoinKind (..), Materialization (..), Statement (..), Subquery (..))
 import ChuSQL.Core.Model
 import Control.Monad (guard)
-import Data.List (nub)
+import Data.List (nub, partition)
 import Data.Maybe (fromMaybe, isNothing)
 
 -- 查询优化：谓词下推、投影下推、常量折叠、扫描方式与连接顺序选择。
@@ -82,7 +82,7 @@ planHasDivision (Project _ x) = planHasDivision x
 planHasDivision (Distinct x) = planHasDivision x
 planHasDivision (Sort _ x) = planHasDivision x
 planHasDivision (Limit _ x) = planHasDivision x
-planHasDivision (Derived _ x) = planHasDivision x
+planHasDivision (Derived _ _ x) = planHasDivision x
 planHasDivision _ = False
 
 -- | 是否要全部列
@@ -94,7 +94,7 @@ pushProjectLeaf :: Database -> [String] -> RelOp -> RelOp
 pushProjectLeaf db need leaf
     | needsAll need = leaf
     | otherwise = case requiredColumns layout layout need of
-        Just columns | not (all (`elem` columns) (relOpCols db leaf)) -> Project columns leaf
+        Just columns | not (all (`elem` columns) (relOpCols db leaf)) -> Project (nub columns) leaf
         _ -> leaf
   where
     layout = relOpLayout db [] leaf
@@ -147,11 +147,11 @@ pushProjectUnbound db need leaf@(Scan a t _)
   where
     layout = relOpLayout db [] (Scan a t Nothing)
     physical = [(cid, unqualify a name) | (cid, name) <- layout]
-pushProjectUnbound db need (Derived a x)
-    | needsAll need || all (`elem` wanted) (relOpCols db x) = Derived a (pushProjectUnbound db ["*"] x)
-    | otherwise = Derived a (Project wanted (pushProjectUnbound db wanted x))
+pushProjectUnbound db need (Derived mode a x)
+    | mode == Materialized || needsAll need || all (`elem` wanted) (relOpCols db x) = Derived mode a (pushProjectUnbound db ["*"] x)
+    | otherwise = Derived mode a (Project wanted (pushProjectUnbound db wanted x))
   where
-    layout = relOpLayout db [] (Derived a x)
+    layout = relOpLayout db [] (Derived mode a x)
     wanted = nub (maybe (relOpCols db x) (map (unqualify a)) (requiredColumns layout layout need))
 pushProjectUnbound db need leaf@(Lookup{}) = pushProjectLeaf db need leaf
 pushProjectUnbound db need leaf@(Range{}) = pushProjectLeaf db need leaf
@@ -193,10 +193,10 @@ foldConstants (Or a b) = foldNode (Or (foldConstants a) (foldConstants b))
 foldConstants e = e
 
 -- | 点查值不值得改写；没有统计就按老规矩改
-worthLookup :: Database -> String -> String -> Bool
-worthLookup db t col = case tableMetaOf db t of
+worthLookup :: Database -> String -> String -> Value -> Bool
+worthLookup db t col value = case tableMetaOf db t of
     Nothing -> True
-    Just m -> indexCheaper m col (pointRows m col)
+    Just m -> indexCheaper m col (pointRows m col value)
 
 -- | 范围扫描值不值得改写；没有统计就按老规矩改
 worthRange :: Database -> String -> String -> Maybe (Value, Bool) -> Maybe (Value, Bool) -> Bool
@@ -215,10 +215,12 @@ semiJoin db (InSub left query negated) source
         Just (SemiJoin (if negated then NotIn else Matching) left (Col column) source right (Just (subqueryStatement query)))
 semiJoin db (ExistsSub query negated) source
     | [reference] <- subqueryRefs query
-    , Select items (FromTable alias table) (Just (Eq (Col a) (Col b))) [] Nothing [] Nothing <- subqueryStatement query
+    , Select items (FromTable alias table) (Just predicate) [] Nothing [] Nothing <- subqueryStatement query
     , let scan = Scan alias table Nothing
           columns = relOpCols db scan
     , all (localProjection columns . snd) items
+    , ([Eq (Col a) (Col b)], local) <- partition (elem reference . colsInExpr) (splitConj predicate)
+    , all (localFilter columns) local
     , Just column <- localKey columns reference a b
     , let physical = if reference `elem` relOpCols db source then reference else reverse (takeWhile (/= '.') (reverse reference))
     , Right (_, key) <- resolveColumnIdentity (relOpLayout db [] source) physical =
@@ -228,10 +230,18 @@ semiJoin db (ExistsSub query negated) source
                 (Col key)
                 (Col "$semikey")
                 source
-                (Compute (items ++ [("$semikey", Col column)]) scan)
+                (Compute [("$semikey", Col column)] (applyFilters local scan))
                 Nothing
             )
 semiJoin _ _ _ = Nothing
+
+-- | 只提前计算无外层依赖且不会报错的条件
+localFilter :: [String] -> Expr -> Bool
+localFilter columns predicate =
+    not (hasDivision predicate || hasSubquery predicate)
+        && columnsWithin layout (map fst layout) (colsInExpr predicate)
+  where
+    layout = columnLayout columns
 
 -- | 只允许无求值错误的左键
 safeKey :: Expr -> Bool
@@ -270,7 +280,7 @@ scanAccess db alias table predicate = do
     guard (isNothing scale)
     case (predicate, lower) of
         (Eq{}, Just (value, _)) -> do
-            guard (worthLookup db table column)
+            guard (worthLookup db table column value)
             Just (Lookup alias table column value)
         _ -> do
             guard (worthRange db table column lower upper)
@@ -356,7 +366,7 @@ optimizeRelOp db = rewriteNode db . descend
     descend (Limit n x) = Limit n (optimizeRelOp db x)
     descend (Join kind l r c) = Join kind (optimizeRelOp db l) (optimizeRelOp db r) c
     descend (SemiJoin kind left right l r query) = SemiJoin kind left right (optimizeRelOp db l) (optimizeRelOp db r) query
-    descend (Derived a x) = Derived a (optimizeRelOp db x)
+    descend (Derived mode a x) = Derived mode a (optimizeRelOp db x)
     descend x = x
 
 -- | 反复跑到不动点

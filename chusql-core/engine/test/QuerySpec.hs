@@ -117,7 +117,7 @@ spec = do
                     ( Select
                         { selectItems = [("d.name", Col "d.name")]
                         , selectFrom =
-                            FromSubquery
+                            FromSubquery Automatic
                                 (Just "d")
                                 (Select [("name", Col "name")] (FromTable Nothing "users") Nothing [] Nothing [] Nothing)
                         , selectWhere = Nothing
@@ -137,7 +137,7 @@ spec = do
                     ( FromJoin
                         InnerJoin
                         (FromTable (Just "u") "users")
-                        (FromSubquery (Just "d") (Select [("name", Col "name")] (FromTable Nothing "users") Nothing [] Nothing [] Nothing))
+                        (FromSubquery Automatic (Just "d") (Select [("name", Col "name")] (FromTable Nothing "users") Nothing [] Nothing [] Nothing))
                         (Eq (Col "u.name") (Col "d.name"))
                     )
 
@@ -199,7 +199,7 @@ spec = do
                     ( Select
                         { selectItems = [("t.name", Col "t.name")]
                         , selectFrom =
-                            FromSubquery
+                            FromSubquery Automatic
                                 (Just "t")
                                 (Select [("name", Col "name")] (FromTable Nothing "users") Nothing [] Nothing [] Nothing)
                         , selectWhere = Nothing

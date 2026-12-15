@@ -55,7 +55,7 @@ spec = do
                 `shouldBe` Left "late argument"
 
         it "bounds derived rows and join expansion without leaking into the next query" $ do
-            let derived = Derived Nothing source
+            let derived = Derived Automatic Nothing source
                 joined = Join InnerJoin (Scan (Just "a") "users" (Just ["id"])) (Scan (Just "b") "users" (Just ["id"])) (LitBool True)
             limited 400 derived `shouldSatisfy` exceeded
             limited 1100 joined `shouldSatisfy` exceeded
@@ -97,7 +97,7 @@ spec = do
                 db = [("users", table)]
                 -- | 直接扫描与强制哈希连接应保持相同结果
                 joinPlan right = Join LeftJoin (Scan (Just "l") "users" Nothing) right (Eq (Col "l.age") (Col "r.age"))
-                expected = evalRelOp db (joinPlan (Derived (Just "r") (Scan Nothing "users" Nothing)))
+                expected = evalRelOp db (joinPlan (Derived Automatic (Just "r") (Scan Nothing "users" Nothing)))
             probe <- newProbe table 1
             runProbeStorage (evalRelOpM db (joinPlan (Scan (Just "r") "users" Nothing))) probe `shouldReturn` expected
             recordedCalls probe `shouldReturn` ["scan:users", "lookup:users.age", "scan:users"]

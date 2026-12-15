@@ -13,13 +13,26 @@ tableMetaOf db t = lookup t db >>= tableMeta
 probeCost :: Int -> Int
 probeCost rows = max 1 (ceiling (logBase 2 (fromIntegral (max 2 rows) :: Double)))
 
--- | 等值点查的估算命中行数：行数除以该列不同值数
-pointRows :: TableMeta -> String -> Int
-pointRows m col = case [d | (c, d, _) <- metaDistinct m, c == col, d > 1] of
-    (d : _) -> max 1 (rows `div` d)
-    [] -> rows
+-- | 小整数域按桶估算，其余按非空行均摊
+pointRows :: TableMeta -> String -> Value -> Int
+pointRows m col value = case (value, histogramFor m col) of
+    (VInt n, Just (Histogram lo hi buckets))
+        | not (null buckets), lo <= hi, abs lo < 2 ** 53, abs hi < 2 ** 53 ->
+            let x = fromIntegral n
+                count = length buckets
+                total = min rows (sum buckets)
+                bucket = min (count - 1) (floor ((x - lo) / (hi - lo) * fromIntegral count))
+             in if x < lo || x > hi then 0
+                else if hi == lo then total
+                else if hi - lo < fromIntegral count then min total (buckets !! bucket)
+                else average total
+    _ -> average rows
   where
     rows = max 0 (metaRowCount m)
+    -- | 直方图不包含空值，估计不能超过总量
+    average total = case [d | (c, d, _) <- metaDistinct m, c == col, d > 1] of
+        d : _ | total > 0 -> max 1 (total `div` d)
+        _ -> total
 
 -- | 范围扫描的估算命中行数：有直方图按桶算，没有按四分之一
 rangeRows :: TableMeta -> String -> Maybe (Value, Bool) -> Maybe (Value, Bool) -> Int

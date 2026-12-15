@@ -419,7 +419,7 @@ fromSubquerySource = do
     mAlias <- optional ((keyword "as" *> aliasName) <|> aliasName)
     case mAlias of
         Nothing -> fail "FROM subquery needs an alias"
-        Just name -> return (FromSubquery (Just name) stmt)
+        Just name -> return (FromSubquery Automatic (Just name) stmt)
 
 -- | 一个 JOIN ... ON
 joinClause :: Parser (JoinKind, FromClause, Expr)
@@ -864,29 +864,30 @@ withStatement = do
     main <- selectStatement
     either fail return (expandWith defs main)
 
--- | 一个 CTE：名字、可选列清单与查询
-cteDef :: Parser (String, [String], Statement)
+-- | 解析只读 CTE 的列名和物化方式
+cteDef :: Parser (String, [String], Materialization, Statement)
 cteDef = do
     name <- identifier
     cols <- fromMaybe [] <$> optional (between (symbol "(") (symbol ")") (sepBy1 identifier (symbol ",")))
     keyword "as"
+    mode <- option Automatic (Materialized <$ keyword "materialized" <|> Inline <$ (keyword "not" *> keyword "materialized"))
     body <- between (symbol "(") (symbol ")") queryStatement
-    return (name, cols, body)
+    return (name, cols, mode, body)
 
 -- | 查询：允许 WITH 开头
 queryStatement :: Parser Statement
 queryStatement = withStatement <|> selectStatement
 
 -- | 按顺序把每个 CTE 展开成派生表
-expandWith :: [(String, [String], Statement)] -> Statement -> Either String Statement
+expandWith :: [(String, [String], Materialization, Statement)] -> Statement -> Either String Statement
 expandWith defs main = go [] defs
   where
     -- \| 前面的 CTE 已进环境，接着展开本体
     go env [] = expandStatement env main
-    go env ((name, cols, body) : rest) = do
+    go env ((name, cols, mode, body) : rest) = do
         body' <- expandStatement env body
         named <- renameColumns name cols body'
-        go (env ++ [(cteKey name, named)]) rest
+        go (env ++ [(cteKey name, (mode, named))]) rest
 
 -- | CTE 名不分大小写
 cteKey :: String -> String
@@ -918,8 +919,10 @@ checkCteArity name cols out
     | length cols == length out = Right ()
     | otherwise = Left ("WITH: column list of " ++ name ++ " does not match its query")
 
+type CteEnv = [(String, (Materialization, Statement))]
+
 -- | 把语句里对 CTE 的引用换成派生表
-expandStatement :: [(String, Statement)] -> Statement -> Either String Statement
+expandStatement :: CteEnv -> Statement -> Either String Statement
 expandStatement env stmt = case stmt of
     SelectDistinct q -> SelectDistinct <$> expandStatement env q
     q@Select{selectFrom = fromC, selectItems = items, selectWhere = mWhere} -> do
@@ -936,18 +939,18 @@ expandStatement env stmt = case stmt of
     expandOrder ordering = Right ordering
 
 -- | 来源树里的 CTE 引用换成派生表
-expandClause :: [(String, Statement)] -> FromClause -> Either String FromClause
+expandClause :: CteEnv -> FromClause -> Either String FromClause
 expandClause env fromC = case fromC of
     FromTable mAlias tbl
-        | Just body <- lookup (cteKey tbl) env -> Right (FromSubquery (Just (fromMaybe tbl mAlias)) body)
+        | Just (mode, body) <- lookup (cteKey tbl) env -> Right (FromSubquery mode (Just (fromMaybe tbl mAlias)) body)
         | otherwise -> Right fromC
-    FromSubquery mAlias stmt -> FromSubquery mAlias <$> expandStatement env stmt
+    FromSubquery mode mAlias stmt -> FromSubquery mode mAlias <$> expandStatement env stmt
     FromJoin kind left right cond ->
         FromJoin kind <$> expandClause env left <*> expandClause env right <*> expandExpr env cond
     FromUnit -> Right FromUnit
 
 -- | 表达式里的子查询也要展开
-expandExpr :: [(String, Statement)] -> Expr -> Either String Expr
+expandExpr :: CteEnv -> Expr -> Either String Expr
 expandExpr env e = case e of
     Construct tid arguments -> Construct tid <$> mapM go arguments
     BoundConstruct tid arguments -> BoundConstruct tid <$> mapM go arguments

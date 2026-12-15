@@ -12,7 +12,7 @@ import ChuSQL.Core.Engine.Builtin (aggregateArg, builtinOfExpr, inValues, invoke
 import ChuSQL.Core.Engine.Runtime.Relation (bindOptimizedRelOp, orderRow)
 import ChuSQL.Core.Engine.Storage (IndexResult (..), MonadStorage (..))
 import ChuSQL.Core.Engine.Storage.Memory (runMemoryStorage)
-import ChuSQL.Core.Engine.Syntax.AST (Expr (..), JoinKind (..), SortDir, Subquery (..))
+import ChuSQL.Core.Engine.Syntax.AST (Expr (..), JoinKind (..), Materialization (..), SortDir, Subquery (..))
 import ChuSQL.Core.Model
 import Control.Monad (filterM)
 import Control.Monad.Trans.Class (lift)
@@ -714,8 +714,12 @@ evalNode db outer (Limit n (Filter expression op))
 evalNode db outer (Limit n op) = do
     rows <- evalRelOpIn db outer op
     pure (fmap (take n) rows)
-evalNode db outer (Derived mAlias op) = do
-    rows <- materialize (show ("derived", op, outer)) (evalRelOpIn db outer op)
+evalNode db outer (Derived mode mAlias op) = do
+    rows <- case mode of
+        Inline -> evalRelOpIn db outer op
+        -- CTE 本体独立绑定，外层行和引用别名不参与缓存。
+        Materialized -> materialize (show ("cte", op)) (evalRelOpIn db [] op)
+        Automatic -> materialize (show ("derived", op, outer)) (evalRelOpIn db outer op)
     pure (fmap (prefixRows mAlias) rows)
 evalNode db outer (SemiJoin kind left right l r query) = do
     rows <- evalRelOpIn db outer l

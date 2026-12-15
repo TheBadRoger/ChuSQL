@@ -87,7 +87,7 @@ typeDependencies catalog types = collect [] (concatMap typeDomains types)
 sourceTables :: FromClause -> [String]
 sourceTables source = case source of
     FromTable _ name -> [name]
-    FromSubquery _ statement -> queryTables statement
+    FromSubquery _ _ statement -> queryTables statement
     FromJoin _ left right condition -> sourceTables left ++ sourceTables right ++ expressionTables condition
     FromUnit -> []
 

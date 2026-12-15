@@ -494,7 +494,7 @@ scopeDdl current statement = case statement of
 tableRefsOf :: FromClause -> [Text]
 tableRefsOf FromUnit = []
 tableRefsOf (FromTable _ name) = [T.pack name]
-tableRefsOf (FromSubquery _ stmt) = statementTables stmt
+tableRefsOf (FromSubquery _ _ stmt) = statementTables stmt
 tableRefsOf (FromJoin _ left right cond) = tableRefsOf left ++ tableRefsOf right ++ exprTables cond
 
 -- | 表达式里出现的表（子查询是唯一的来路）

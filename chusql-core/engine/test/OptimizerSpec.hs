@@ -1,7 +1,7 @@
 module OptimizerSpec (spec) where
 
 import ChuSQL.Core.Engine (rowsOf, runStatement)
-import ChuSQL.Core.Engine.Algebra.Cost (rangeRows, selectivityOf)
+import ChuSQL.Core.Engine.Algebra.Cost (pointRows, rangeRows, selectivityOf)
 import ChuSQL.Core.Engine.Algebra.Eval (evalRelOp)
 import ChuSQL.Core.Engine.Algebra.JoinOrder (reorderJoins)
 import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), renderPlan)
@@ -34,6 +34,12 @@ spec = do
             -- 非数值与 NULL 不参与；只有一个值都落第 0 桶
             histogramOf [VStr "a", VNull] `shouldBe` Nothing
             histogramOf [VInt 5, VNull, VStr "a"] `shouldBe` Just (Histogram 5 5 (1 : replicate 15 0))
+
+        it "distinguishes hot, rare and absent keys without counting NULL rows" $ do
+            let hist = Histogram 0 1 (900 : replicate 14 0 ++ [10])
+                meta = TableMeta 1000 [("k", 2, False)] [("k", hist)] ["k"]
+            map (pointRows meta "k" . VInt) [0, 1, 2] `shouldBe` [900, 10, 0]
+            pointRows meta{metaHistograms = []} "k" (VInt 0) `shouldBe` 500
 
         it "estimates a range from the histogram buckets" $ do
             let hist = Histogram 0 1600 (replicate 16 100)
@@ -99,7 +105,7 @@ spec = do
             optimize testDB relOp `shouldBe` relOp
 
         it "projects derived outputs without dropping expression errors" $ do
-            let original = Project ["d.name"] (Derived (Just "d") (Compute [("name", Col "name"), ("bad", Div (LitInt 1) (LitInt 0))] (Scan Nothing "users" Nothing)))
+            let original = Project ["d.name"] (Derived Automatic (Just "d") (Compute [("name", Col "name"), ("bad", Div (LitInt 1) (LitInt 0))] (Scan Nothing "users" Nothing)))
             evalRelOp testDB (optimize testDB original) `shouldBe` evalRelOp testDB original
             evalRelOp testDB original `shouldBe` Left "division by zero"
             sameResultAsUnoptimized "SELECT d.name FROM (SELECT name, age FROM users) d WHERE d.age > 20 ORDER BY d.name"
@@ -166,6 +172,18 @@ spec = do
             fmap planTables (optimizedPlanIn chainDBWithoutStats sql) `shouldBe` Right ["a", "b", "c"]
             -- 行序可观察（没有 ORDER BY）：不动顺序
             fmap planTables (optimizedPlanIn chainDB unordered) `shouldBe` Right ["a", "b", "c"]
+            let ties = "SELECT a.id, b.id FROM a JOIN b ON a.id = b.a_id JOIN c ON b.id = c.b_id ORDER BY a.id"
+            fmap planTables (optimizedPlanIn chainDB ties) `shouldBe` Right ["a", "b", "c"]
+
+        it "joins the smaller filtered input first when a key is skewed" $ do
+            let hist = Histogram 0 1 (900 : replicate 14 0 ++ [10])
+                userStats = TableMeta 1000 [("id", 1000, False), ("age", 2, False)] [("age", hist)] []
+                orderStats = TableMeta 1000 [("user_id", 1000, False), ("id", 1000, False)] [] []
+                db = [("users", users{tableMeta = Just userStats}), ("orders", orders{tableMeta = Just orderStats})]
+                -- | 热门值应先连接右侧，稀有值应保留左侧
+                order key = fmap planTables (optimizedPlanIn db ("SELECT a.id FROM users a JOIN orders b ON a.id = b.user_id JOIN users c ON b.id = c.id WHERE a.age = " ++ key ++ " AND c.id <= 250 ORDER BY a.id"))
+            order "0" `shouldBe` Right ["orders", "users", "users"]
+            order "1" `shouldBe` Right ["users", "orders", "users"]
 
         it "keeps an inner join chain result identical when it reorders it" $ do
             let sql =
@@ -279,6 +297,12 @@ spec = do
 
         it "keeps projection with ORDER BY and LIMIT results identical" $ do
             sameResultAsUnoptimized "SELECT u.name FROM users u JOIN orders o ON u.id = o.user_id ORDER BY o.product DESC LIMIT 2"
+
+        it "binds an indexed join key once and preserves repeated output columns" $ do
+            let sql = "SELECT u.id, u.id FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE u.id <= 3 ORDER BY u.age"
+                result = parseStatement sql >>= prepare testDB >>= translate >>= bindOptimizedRelOp testDB [] >>= evalRelOp testDB
+            fmap (map (map snd)) result `shouldBe` Right [[VInt i, VInt i] | i <- [2, 1, 1, 3]]
+            sameResultAsUnoptimized "SELECT u.id FROM users u LEFT JOIN orders o ON u.id = o.user_id WHERE u.id = 1"
 
         it "returns projected columns in the order the SELECT list asks for" $ do
             rowsOf (parseStatement "SELECT age, name FROM users WHERE id = 1" >>= runStatement testDB)
@@ -424,7 +448,7 @@ planTables op = case op of
     Limit _ x -> planTables x
     Join _ l r _ -> planTables l ++ planTables r
     SemiJoin _ _ _ l r _ -> planTables l ++ planTables r
-    Derived _ x -> planTables x
+    Derived _ _ x -> planTables x
     Unit -> []
 
 -- | 取计划里第一个过滤条件
@@ -444,7 +468,7 @@ firstFilterCond (Join _ l r _) = firstFilterCond l <|> firstFilterCond r
 firstFilterCond (Scan{}) = Nothing
 firstFilterCond (Lookup{}) = Nothing
 firstFilterCond (Range{}) = Nothing
-firstFilterCond (Derived _ x) = firstFilterCond x
+firstFilterCond (Derived _ _ x) = firstFilterCond x
 
 -- | 判断计划里是否还有过滤节点
 anyFilter :: RelOp -> Bool
@@ -467,7 +491,7 @@ stripProjects (Scan a t _) = Scan a t Nothing
 stripProjects (Lookup a t c k) = Lookup a t c k
 stripProjects (Range a t c lo hi) = Range a t c lo hi
 stripProjects (SemiJoin k a b l r sub) = SemiJoin k a b (stripProjects l) (stripProjects r) sub
-stripProjects (Derived a x) = Derived a (stripProjects x)
+stripProjects (Derived mode a x) = Derived mode a (stripProjects x)
 
 -- | 解析并做投影下推，返回计划
 projectedPlan :: String -> Either String RelOp

@@ -565,6 +565,31 @@ sampleQuery bench label statement expected = do
     times <- replicateM 7 (fst <$> measure action)
     latencies label expected times
 
+-- | 对照倾斜键连接与重复引用的执行成本
+skewScenarios :: Bench -> Int -> IO ()
+skewScenarios bench n = do
+    _ <- runSql bench "CREATE TABLE skewed (id int, k int)"
+    -- | 每百行含七十个热门键、一个稀有键
+    let key :: Int -> String
+        key i
+            | i `mod` 100 < 70 = "0"
+            | i `mod` 100 == 70 = "1"
+            | otherwise = "NULL"
+        -- | 对同一连接只改变筛选值
+        joined k = "SELECT s.id FROM skewed s JOIN users u ON s.id = u.id JOIN users t ON u.id = t.id WHERE s.k = " ++ k ++ " AND t.age >= 60 ORDER BY s.id"
+        -- | 按生成规则计算连接结果行数
+        expected k = length [() | i <- [1 .. n], key i == k, i `mod` 100 >= 60]
+        -- | 对比同一只读查询的两种执行方式
+        cte hint = "WITH x AS " ++ hint ++ " (SELECT id, k FROM skewed WHERE k = 1) SELECT a.id FROM x a JOIN x b ON a.id = b.id"
+    loadBatch bench "skewed" "id,k" n (\i -> printf "(%d,%s)" i (key i))
+    checkCount bench "skewed" n
+    sampleQuery bench "skew_hot" (joined "0") (expected "0")
+    sampleQuery bench "skew_rare" (joined "1") (expected "1")
+    sampleQuery bench "skew_empty" (joined "2") 0
+    sampleQuery bench "skew_null" "SELECT id FROM skewed WHERE k IS NULL" (expected "NULL")
+    sampleQuery bench "cte_materialized" (cte "MATERIALIZED") (expected "1")
+    sampleQuery bench "cte_inline" (cte "NOT MATERIALIZED") (expected "1")
+
 -- | 运行索引聚合连接事务与并发压力
 pressureScenarios :: Bench -> Int -> Int -> IO ()
 pressureScenarios bench u o = do
@@ -585,6 +610,8 @@ pressureScenarios bench u o = do
     sampleQuery bench "cte_group" "WITH ages AS (SELECT age FROM users) SELECT age, COUNT(*) FROM ages GROUP BY age" 100
     sampleQuery bench "scalar_subquery" "SELECT name, (SELECT COUNT(*) FROM orders) FROM users LIMIT 100" 100
     sampleQuery bench "correlated_exists20" "SELECT u.name FROM (SELECT id,name FROM users WHERE id <= 20) u WHERE EXISTS (SELECT id FROM orders o WHERE o.user_id = u.id)" 20
+    sampleQuery bench "filtered_exists20" "SELECT u.name FROM (SELECT id,name FROM users WHERE id <= 20) u WHERE EXISTS (SELECT id FROM orders o WHERE o.user_id = u.id AND o.id <= 10)" 10
+    skewScenarios bench u
     _ <- runSql bench "CREATE TABLE wide (id int, payload str)"
     loadBatch bench "wide" "id,payload" (min 5000 u) (\i -> printf "(%d,'%s')" i (replicate 512 'x'))
     checkCount bench "wide" (min 5000 u)

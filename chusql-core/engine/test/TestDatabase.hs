@@ -86,5 +86,5 @@ leftJoinKinds (Distinct x) = leftJoinKinds x
 leftJoinKinds (Sort _ x) = leftJoinKinds x
 leftJoinKinds (BoundSort _ x) = leftJoinKinds x
 leftJoinKinds (Limit _ x) = leftJoinKinds x
-leftJoinKinds (Derived _ x) = leftJoinKinds x
+leftJoinKinds (Derived _ _ x) = leftJoinKinds x
 leftJoinKinds _ = []

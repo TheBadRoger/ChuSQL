@@ -63,12 +63,13 @@ planReads dependencies plan =
         Project _ child -> scanReads child
         Distinct child -> scanReads child
         Limit _ child -> scanReads child
-        Derived _ child -> scanReads child
+        Derived _ _ child -> scanReads child
         Sort _ child -> scanReads child
         BoundSort items child | not (any (hasSubquery . fst) items) -> scanReads child
         Aggregate _ items child | not (any (hasSubquery . snd) items) -> scanReads child
         BoundAggregate keys items child | not (any (hasSubquery . snd) (keys ++ items)) -> scanReads child
         Join _ left right condition | not (hasSubquery condition) -> (++) <$> scanReads left <*> scanReads right
+        SemiJoin _ _ _ left right _ -> (++) <$> scanReads left <*> scanReads right
         Unit -> Just []
         _ -> Nothing
 

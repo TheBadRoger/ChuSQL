@@ -13,7 +13,7 @@ import Data.List (nub)
 fromToRelOp :: FromClause -> Either String RelOp
 fromToRelOp FromUnit = Right Unit
 fromToRelOp (FromTable mAlias tbl) = Right (Scan mAlias tbl Nothing)
-fromToRelOp (FromSubquery mAlias stmt) = Derived mAlias <$> translate stmt
+fromToRelOp (FromSubquery mode mAlias stmt) = Derived mode mAlias <$> translate stmt
 fromToRelOp (FromJoin kind left right cond) =
     Join kind <$> fromToRelOp left <*> fromToRelOp right <*> pure cond
 

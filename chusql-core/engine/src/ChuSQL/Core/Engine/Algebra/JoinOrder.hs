@@ -6,7 +6,7 @@ import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, hasDivision, hasSubquery)
 import ChuSQL.Core.Engine.Algebra.Op (RelOp (..), hasBoundPlanColumns, relOpLayout)
 import ChuSQL.Core.Engine.Syntax.AST (ColumnId, Expr (..), JoinKind (..))
 import ChuSQL.Core.Model
-import Data.List (foldl', partition)
+import Data.List (partition)
 import Data.Maybe (fromMaybe)
 
 -- 内连接链顺序优化：按统计估算中间结果，只在行序不可观察处重排。
@@ -20,21 +20,33 @@ reorderJoins db op
 -- | 往下带“行序是否不可观察”，可观察时不动内连接
 pass :: Database -> Bool -> RelOp -> RelOp
 pass db free (Distinct x) = Distinct (pass db free x)
-pass db _ (Sort spec x) = Sort spec (pass db True x)
+pass db _ (Sort spec x) = Sort spec (pass db False x)
 pass db _ (Limit n x) = Limit n (pass db False x)
 pass db _ (Aggregate keys aggs x) = Aggregate keys aggs (pass db False x)
-pass db free (Project cols x) = Project cols (pass db free x)
-pass db free (Compute items x) = Compute items (pass db free x)
-pass db free (Filter p x) = Filter p (pass db free x)
-pass db free (Derived a x) = Derived a (pass db free x)
+pass db _ (Project cols x) = Project cols (ordered db cols x)
+pass db _ (Compute items x)
+    | Just cols <- traverse direct items = Compute items (ordered db cols x)
+  where
+    -- | 仅接受不改变值的列投影
+    direct (_, Col name) = Just name
+    direct _ = Nothing
+pass db _ (Compute items x) = Compute items (pass db False x)
+pass db free (Filter p x) = Filter p (pass db (free && not (hasDivision p || hasSubquery p)) x)
+pass db _ (Derived mode a x) = Derived mode a (pass db False x)
 pass db free (SemiJoin kind left right l r query) = SemiJoin kind left right (pass db free l) (pass db False r) query
 pass db free (Join kind l r c)
     | free
     , Just (leaves, conds) <- innerChain (Join kind l r c)
     , Just order <- cheaperOrder db leaves conds =
         rebuildChain db (map (pass db free) order) conds
-    | otherwise = Join kind (pass db free l) (pass db free r) c
+    | otherwise = Join kind (pass db False l) (pass db False r) c
 pass _ _ op = op
+
+-- | 同值排序仍可观察到未参与排序的输出列
+ordered :: Database -> [String] -> RelOp -> RelOp
+ordered db cols (Limit n x) = Limit n (ordered db cols x)
+ordered db cols (Sort spec x) = Sort spec (pass db (all (`elem` map fst spec) cols) x)
+ordered db _ x = pass db False x
 
 -- | 把内连接链拆成叶子与条件，遇到外连接就放弃
 innerChain :: RelOp -> Maybe ([RelOp], [Expr])
@@ -49,14 +61,14 @@ innerChain op = Just ([op], [])
 leafRows :: Database -> RelOp -> Maybe Int
 leafRows db op = case op of
     Scan _ t _ -> rowCountOf db t
-    Lookup _ t c _ -> pointRows <$> tableMetaOf db t <*> pure c
+    Lookup _ t c value -> (\m -> pointRows m c value) <$> tableMetaOf db t
     Range _ t c lo hi -> (\m -> rangeRows m c lo hi) <$> tableMetaOf db t
     Filter p x | not (hasDivision p || hasSubquery p) -> scaleRows db p x <$> leafRows db x
     Project _ x -> leafRows db x
     Compute items x | all (\(_, e) -> not (hasDivision e || hasSubquery e)) items -> leafRows db x
     Sort _ x -> leafRows db x
     Limit n x -> min (max 0 n) <$> leafRows db x
-    Derived _ x -> leafRows db x
+    Derived _ _ x -> leafRows db x
     Unit -> Just 1
     _ -> Nothing
 
@@ -64,9 +76,14 @@ leafRows db op = case op of
 rowCountOf :: Database -> String -> Maybe Int
 rowCountOf db t = metaRowCount <$> tableMetaOf db t
 
--- | 行数估算：等值看不同值数，区间看直方图，其余四分之一
+-- | 按列统计估算过滤后行数
 scaleRows :: Database -> Expr -> RelOp -> Int -> Int
+scaleRows _ _ _ 0 = 0
 scaleRows db p x rows = case p of
+    Eq (Col k) (LitInt v)
+        | Just (alias, t) <- leafSource x
+        , Right (_, key) <- resolveColumnIdentity (relOpLayout db [] x) k
+        , Just meta <- tableMetaOf db t -> min rows (pointRows meta (unqualify alias key) (VInt v))
     Eq (Col k) _ -> case distinctOf db x k of
         Just d | d > 1 -> max 1 (rows `div` d)
         _ -> quarter
@@ -136,16 +153,16 @@ keyDistinct db have x conds = case [v | Eq (Col a) (Col b) <- conds, Just v <- [
     bigger Nothing Nothing = Nothing
 
 -- | 一次连接之后的大致行数
-stepRows :: Database -> [RelOp] -> Int -> RelOp -> [Expr] -> Int
+stepRows :: Database -> [RelOp] -> Integer -> RelOp -> [Expr] -> Integer
 stepRows db have acc x conds = case keyDistinct db have x conds of
-    Just v | v > 1 -> max 1 (acc * rows `div` v)
+    Just v | v > 1, acc * rows > 0 -> max 1 (acc * rows `div` toInteger v)
     _ -> acc * rows
   where
-    rows = fromMaybe 1 (leafRows db x)
+    rows = toInteger (fromMaybe 1 (leafRows db x))
 
 -- | 一批叶子按给定顺序连接，累加每一步的中间结果
-chainCost :: Database -> [RelOp] -> [Expr] -> Int
-chainCost db (l : ls) conds = go [l] (fromMaybe 1 (leafRows db l)) ls
+chainCost :: Database -> [RelOp] -> [Expr] -> Integer
+chainCost db (l : ls) conds = go [l] (toInteger (fromMaybe 1 (leafRows db l))) ls
   where
     -- \| 逐步接上后面的叶子
     go _ _ [] = 0
@@ -179,7 +196,7 @@ bestOrder db leaves conds = pick (map start [0 .. n - 1])
     cost o = chainCost db o conds
 
 -- | 缓存候选成本，成本相同时保留先出现者
-cheapestBy :: (a -> Int) -> a -> [a] -> a
+cheapestBy :: (a -> Integer) -> a -> [a] -> a
 cheapestBy cost first rest = fst (foldl' cheaper (first, cost first) rest)
   where
     -- \| 只计算新候选的成本并保留较小者
@@ -190,7 +207,7 @@ cheapestBy cost first rest = fst (foldl' cheaper (first, cost first) rest)
 -- | 统计齐全、没有除法且确实更省时给出新顺序
 cheaperOrder :: Database -> [RelOp] -> [Expr] -> Maybe [RelOp]
 cheaperOrder db leaves conds
-    | any hasDivision conds = Nothing
+    | length leaves < 3 || any (\e -> hasDivision e || hasSubquery e) conds = Nothing
     | any unknown leaves = Nothing
     | bestCost < textCost = Just best
     | otherwise = Nothing

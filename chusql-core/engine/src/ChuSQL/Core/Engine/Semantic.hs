@@ -70,7 +70,7 @@ checkFrom _ _ FromUnit = Right []
 checkFrom db _ (FromTable mAlias tbl) = do
     (key, t) <- resolveTable db tbl
     Right (prefixColumns (Just (deriveQualifier mAlias key)) (tableCols t))
-checkFrom db _ (FromSubquery mAlias stmt) = do
+checkFrom db _ (FromSubquery _ mAlias stmt) = do
     out <- inferSubqueryOutput db (Scope [] []) (Subquery stmt [])
     Right (prefixColumns mAlias [(name, plainColumn (derivedType t)) | (name, t) <- out])
 checkFrom db outer (FromJoin _ left right cond) = do
@@ -994,7 +994,7 @@ statementColumns stmt = case stmt of
     -- \| 取 FROM 里出现的列
     fromColumns FromUnit = []
     fromColumns (FromTable _ _) = []
-    fromColumns (FromSubquery _ _) = []
+    fromColumns FromSubquery{} = []
     fromColumns (FromJoin _ l r c) = fromColumns l ++ fromColumns r ++ colsInExpr c
 
 -- | 取语句的 FROM 子句，没有就是 FromUnit
@@ -1153,10 +1153,10 @@ resolveFrom _ _ FromUnit = Right FromUnit
 resolveFrom db _ (FromTable alias tbl) = do
     (key, _) <- resolveTable db tbl
     Right (FromTable (Just (deriveQualifier alias key)) key)
-resolveFrom db _ (FromSubquery mAlias stmt) = do
+resolveFrom db _ (FromSubquery mode mAlias stmt) = do
     inner <- resolveSubqueryStatement db [] stmt
     named <- nameDerivedColumns inner
-    Right (FromSubquery mAlias named)
+    Right (FromSubquery mode mAlias named)
 resolveFrom db outer (FromJoin kind left right cond) = do
     l <- resolveFrom db outer left
     r <- resolveFrom db outer right

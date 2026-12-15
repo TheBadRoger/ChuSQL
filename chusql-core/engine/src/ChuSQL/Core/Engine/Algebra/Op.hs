@@ -2,7 +2,7 @@ module ChuSQL.Core.Engine.Algebra.Op (RelOp (..), SemiKind (..), relOpCols, relO
 
 import ChuSQL.Core.Engine.Algebra.Columns (resolveColumnIdentity)
 import ChuSQL.Core.Engine.Algebra.Expr (hasBoundColumns)
-import ChuSQL.Core.Engine.Syntax.AST (ColumnId (..), Expr (..), JoinKind (..), SortDir, SourceId (..), Statement)
+import ChuSQL.Core.Engine.Syntax.AST (ColumnId (..), Expr (..), JoinKind (..), Materialization (..), SortDir, SourceId (..), Statement)
 import ChuSQL.Core.Model
 import Data.Maybe (fromMaybe)
 
@@ -28,7 +28,7 @@ data RelOp
     | Join JoinKind RelOp RelOp Expr
     | -- | 末项仅保存独立 IN 的物化身份
       SemiJoin SemiKind Expr Expr RelOp RelOp (Maybe Statement)
-    | Derived (Maybe String) RelOp
+    | Derived Materialization (Maybe String) RelOp
     deriving (Show, Eq)
 
 -- | 算子会产出哪些列
@@ -55,7 +55,7 @@ relOpCols db (BoundSort _ x) = relOpCols db x
 relOpCols db (Limit _ x) = relOpCols db x
 relOpCols db (Join _ l r _) = relOpCols db l ++ relOpCols db r
 relOpCols db (SemiJoin _ _ _ l _ _) = relOpCols db l
-relOpCols db (Derived mAlias x) = map (qualify mAlias) (relOpCols db x)
+relOpCols db (Derived _ mAlias x) = map (qualify mAlias) (relOpCols db x)
 
 -- | 为来源实例和输出列分配查询内身份
 relOpLayout :: Database -> [Int] -> RelOp -> [(ColumnId, String)]
@@ -73,7 +73,7 @@ relOpLayout db path op = case op of
     BoundAggregate keys items child -> outputs (keys ++ items) child
     Join _ left right _ -> relOpLayout db (path ++ [0]) left ++ relOpLayout db (path ++ [1]) right
     SemiJoin _ _ _ left _ _ -> relOpLayout db (path ++ [0]) left
-    Derived alias child -> [(cid, qualify alias name) | (cid, name) <- layout child]
+    Derived _ alias child -> [(cid, qualify alias name) | (cid, name) <- layout child]
     Filter _ child -> layout child
     Distinct child -> layout child
     Sort _ child -> layout child
@@ -117,7 +117,7 @@ hasBoundPlanColumns op = case op of
     Distinct child -> hasBoundPlanColumns child
     Sort _ child -> hasBoundPlanColumns child
     Limit _ child -> hasBoundPlanColumns child
-    Derived _ child -> hasBoundPlanColumns child
+    Derived _ _ child -> hasBoundPlanColumns child
     _ -> False
   where
     -- \| 检查两个输入的绑定状态
@@ -172,6 +172,6 @@ renderPlan = go 0
                 ++ go (ind + 1) l
                 ++ "\n"
                 ++ go (ind + 1) r
-        Derived a x -> pad ++ "Derived " ++ show a ++ "\n" ++ go (ind + 1) x
+        Derived mode a x -> pad ++ "Derived " ++ show mode ++ " " ++ show a ++ "\n" ++ go (ind + 1) x
       where
         pad = replicate (ind * 2) ' '

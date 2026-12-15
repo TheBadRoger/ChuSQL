@@ -1,4 +1,4 @@
-module ChuSQL.Core.Engine.Syntax.AST (Statement (..), DomainDefinition (..), DomainAlter (..), FromClause (..), JoinKind (..), SourceId (..), ColumnId (..), Expr (..), Subquery (..), Quantifier (..), CompareOp (..), SortDir (..), OrderKey (..), makeSelect, distinctOrdering, orderPosition, orderExpression, orderKeyExpression) where
+module ChuSQL.Core.Engine.Syntax.AST (Statement (..), DomainDefinition (..), DomainAlter (..), FromClause (..), Materialization (..), JoinKind (..), SourceId (..), ColumnId (..), Expr (..), Subquery (..), Quantifier (..), CompareOp (..), SortDir (..), OrderKey (..), makeSelect, distinctOrdering, orderPosition, orderExpression, orderKeyExpression) where
 
 import ChuSQL.Core.Engine.Runtime.Functions (FunctionId)
 import ChuSQL.Core.Engine.Runtime.Types (RuntimeValue, TypeExpr, TypeId)
@@ -93,10 +93,13 @@ data JoinKind
     | LeftJoin
     deriving (Show, Eq)
 
--- | 数据来源：单表、派生表（子查询，输出列已改成裸列名）、带连接的来源，或空
+-- | 自动复用相同计划、共享完整结果或独立执行
+data Materialization = Automatic | Materialized | Inline deriving (Show, Eq)
+
+-- | 数据来源：单表、派生表、连接或空
 data FromClause
     = FromTable (Maybe String) String
-    | FromSubquery (Maybe String) Statement
+    | FromSubquery Materialization (Maybe String) Statement
     | FromJoin JoinKind FromClause FromClause Expr
     | FromUnit
     deriving (Show, Eq)

@@ -90,7 +90,7 @@ bindRelOpWith bindExpression db outer = bind []
         Sort ordering child -> bind path (BoundSort [(Col name, direction) | (name, direction) <- ordering] child)
         BoundSort ordering child -> BoundSort <$> mapM (sortIn path child) ordering <*> bind (inputPath path op) child
         Limit count child -> Limit count <$> bind (inputPath path op) child
-        Derived alias child -> Derived alias <$> bind (inputPath path op) child
+        Derived mode alias child -> Derived mode alias <$> bind (inputPath path op) child
         _ -> Right op
     -- \| 输出算子为输入保留独立路径
     inputPath path op = case op of
