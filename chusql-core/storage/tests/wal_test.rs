@@ -299,6 +299,28 @@ fn trailing_torn_frame_can_be_truncated() {
     assert_eq!(wal.read_all().unwrap().records.len(), 1);
 }
 
+/// 提交帧写完前的每个截断点都只保留上一组
+#[test]
+fn torn_group_never_becomes_a_legacy_singleton() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wal = Wal::new(dir.path().join("wal.log"));
+    let op = WalOp::InsertBatch {
+        table: "items".into(),
+        rows: vec![row(&[("code", json!(7))]); 3],
+    };
+    wal.append_group(std::slice::from_ref(&op))?;
+    let first = wal.read_all()?;
+    wal.append_group(&[op.clone(), op])?;
+    let end = wal.read_all()?.good_len;
+    for cut in (first.good_len..end).rev() {
+        wal.truncate_to(cut)?;
+        let scan = wal.read_all()?;
+        assert_eq!(scan.records, first.records, "cut at {cut}");
+        assert_eq!(scan.good_len, first.good_len);
+    }
+    Ok(())
+}
+
 /// 完整损坏帧返回错误而非截断成功
 #[test]
 fn complete_corrupt_frame_is_rejected() {

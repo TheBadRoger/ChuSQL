@@ -1,9 +1,9 @@
 use super::Server;
 use crate::heap::{HeapTable, row_key, scalar_int};
-use crate::protocol::Row;
 use crate::wal::{WalOp, committed_ops, records_after};
 use crate::{log_debug, log_info, log_warn};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::Error;
 use std::sync::atomic::Ordering;
 
 // 恢复已提交的 WAL，核验重放结果并重建派生索引。
@@ -15,51 +15,62 @@ impl Server {
         let wal = &self.wal;
         let checkpoint = wal.read_checkpoint()?.unwrap_or(0);
         let scan = wal.read_all()?;
-        let latest_commit = scan
-            .records
-            .iter()
-            .filter(|(_, op)| matches!(op, WalOp::Commit))
-            .map(|(lsn, _)| *lsn)
-            .max()
-            .unwrap_or(checkpoint);
-        if self.mvcc.csn()? > checkpoint.max(latest_commit) {
-            return Err(std::io::Error::other(
-                "MVCC version is ahead of recoverable WAL",
-            ));
-        }
-        if scan.records.is_empty() {
-            if wal.path().exists() {
-                wal.truncate_to(scan.good_len)?;
-            }
-            return Ok(());
-        }
-        // 检查点以内的记录已经落盘，直接按边界截掉
         let pending = records_after(&scan.records, checkpoint);
         let records = committed_ops(&pending);
-        if records.is_empty() {
-            log_warn!(core, "discarding uncommitted WAL records");
-            // 边界之后的都是没提交的尾巴，直接丢
-            wal.truncate_after(checkpoint)?;
-            return Ok(());
-        }
         let max_lsn = pending
             .iter()
             .rev()
-            .find(|(_, op)| *op == WalOp::Commit)
+            .find(|(_, op)| matches!(op, WalOp::Commit))
             .map(|(lsn, _)| *lsn)
             .or_else(|| records.last().map(|(lsn, _)| *lsn))
-            .unwrap_or(0);
+            .unwrap_or(checkpoint);
+        let published = self.mvcc.csn()?;
+        if published > max_lsn {
+            return Err(Error::other("MVCC version is ahead of recoverable WAL"));
+        }
+        if records.is_empty() {
+            // 只剩已检查点的前缀或未提交的尾部。
+            if wal.path().exists() {
+                wal.clear()?;
+            }
+            return Ok(());
+        }
         log_warn!(core, "replaying {} committed WAL records", records.len());
+        let mut unkeyed = HashMap::new();
+        for (_, op) in &records {
+            if let (Some(table), Some(rows)) = (op.table(), op.inserted_rows())
+                && rows.iter().any(|row| row_key(row, "id").is_none())
+            {
+                unkeyed.entry(table).or_insert_with(Vec::new);
+            }
+        }
+        if !unkeyed.is_empty() && published != checkpoint && published != max_lsn {
+            return Err(Error::other("missing MVCC boundary for WAL append"));
+        }
+        for (_, op) in &records {
+            if let Some(ops) = op.table().and_then(|table| unkeyed.get_mut(table)) {
+                ops.push(op);
+            }
+        }
         self.page_lsn.store(max_lsn, Ordering::Release);
         self.rebuild_recovery_indexes(&records)?;
         for (_, op) in &records {
+            if let Some(table) = op.table()
+                && let Some(ops) = unkeyed.get_mut(table)
+            {
+                if !ops.is_empty() {
+                    self.replay_unkeyed(table, ops, published == max_lsn)?;
+                    ops.clear();
+                }
+                continue;
+            }
             self.replay_op(op)?;
             self.flush_op_tables(op)?;
         }
         self.flush_all_tables()?;
         self.publish_mvcc(max_lsn)?;
         wal.write_checkpoint(max_lsn)?;
-        wal.truncate_before(max_lsn)?;
+        wal.clear()?;
         log_info!(core, "WAL replay complete");
         Ok(())
     }
@@ -101,12 +112,81 @@ impl Server {
         Ok(())
     }
 
+    /// 按已发布的行序核对无键追加，只补未落盘的后缀
+    fn replay_unkeyed(
+        &self,
+        table: &str,
+        changes: &[&WalOp],
+        published: bool,
+    ) -> std::io::Result<()> {
+        let ops = changes.iter().copied();
+        let mut append_only = true;
+        for op in ops.clone() {
+            match op {
+                WalOp::Insert { .. } | WalOp::InsertBatch { .. } => {}
+                WalOp::ReplaceAll { .. } | WalOp::DeleteKeys { .. } => append_only = false,
+                _ => return Err(Error::other("unsupported schema change with WAL append")),
+            }
+        }
+        let id = self
+            .catalog
+            .lock()
+            .map_err(|_| Error::other("catalog lock poisoned"))?
+            .describe(table)
+            .map(|schema| schema.object_id);
+        let snapshot = self.mvcc.recovery_snapshot(table, id)?;
+        let prior = snapshot.iter().flat_map(|s| s.rows());
+        let mut stored = self.with_table(table, |heap| heap.scan())?;
+        if published {
+            // 版本发布晚于所有堆页，不能再将同一提交追加一次。
+            let mut suffix = stored.iter().rev();
+            if snapshot.is_none()
+                || !prior.eq(&stored)
+                || (append_only
+                    && ops
+                        .filter_map(WalOp::inserted_rows)
+                        .flatten()
+                        .rev()
+                        .any(|row| suffix.next() != Some(row)))
+            {
+                return Err(Error::other("WAL append differs from published MVCC rows"));
+            }
+        } else if append_only {
+            let mut tail = stored.iter();
+            for row in prior {
+                if tail.next() != Some(row) {
+                    return Err(Error::other("WAL append differs from checkpoint rows"));
+                }
+            }
+            let mut batch = ops.filter_map(WalOp::inserted_rows).flatten();
+            for row in tail {
+                if batch.next() != Some(row) {
+                    return Err(Error::other("WAL append conflicts with stored prefix"));
+                }
+            }
+            let start = stored.len();
+            stored.extend(batch.cloned());
+            self.with_table(table, |heap| heap.insert_rows(&stored[start..]))?;
+        } else {
+            // 同一事务还删除或替换了旧行，按检查点和完整写集还原。
+            let mut expected = prior.cloned().collect();
+            Self::apply_row_changes(&mut expected, ops);
+            if stored != expected {
+                self.with_table(table, |heap| heap.replace_all(&expected))?;
+                stored = expected;
+            }
+        }
+        let mut catalog = self
+            .catalog
+            .lock()
+            .map_err(|_| Error::other("catalog lock poisoned"))?;
+        catalog.rebuild_stats(table, &stored)?;
+        catalog.save(self.catalog_path())
+    }
+
     /// 重放一条操作：数据已经生效的不再重复写
     fn replay_op(&self, op: &WalOp) -> std::io::Result<()> {
-        // 小缓存可在一批行中途刷盘。仅凭唯一身份和完整内容跳过已写行。
-        if let WalOp::InsertBatch { table, rows } = op
-            && rows.len() > 1
-            && rows.iter().all(|row| row_key(row, "id").is_some())
+        if let (Some(table), Some(rows)) = (op.table(), op.inserted_rows())
             && self.table_exists(table)?
         {
             let stored = self.with_table(table, |heap| heap.scan())?;
@@ -129,7 +209,7 @@ impl Server {
             }
             return self.apply_op(
                 &WalOp::InsertBatch {
-                    table: table.clone(),
+                    table: table.to_owned(),
                     rows: missing,
                 },
                 &mut Vec::new(),
@@ -162,7 +242,7 @@ impl Server {
                 ));
             }
         }
-        if !matches!(op, WalOp::ReplaceAll { .. }) && self.op_already_applied(op)? {
+        if self.op_already_applied(op)? {
             log_debug!(core, "WAL record already applied, skipping");
             return Ok(());
         }
@@ -172,15 +252,6 @@ impl Server {
     /// 这条操作对应的数据是不是已经落盘了
     fn op_already_applied(&self, op: &WalOp) -> std::io::Result<bool> {
         match op {
-            WalOp::Insert { table, row } => self.applied_rows(table, std::slice::from_ref(row)),
-            WalOp::InsertBatch { table, rows } => self.applied_rows(table, rows),
-            WalOp::ReplaceAll { table, rows } => {
-                if self.catalog.lock().unwrap().describe(table).is_none() {
-                    return Ok(false);
-                }
-                let stored = self.with_table(table, |t| t.scan())?;
-                Ok(stored == *rows)
-            }
             WalOp::DeleteKeys { table, keys } => {
                 if keys.is_empty() {
                     return Ok(true);
@@ -231,17 +302,5 @@ impl Server {
             }
             _ => Ok(false),
         }
-    }
-
-    /// 这些行是不是都已经在表里
-    fn applied_rows(&self, table: &str, rows: &[Row]) -> std::io::Result<bool> {
-        if rows.is_empty() {
-            return Ok(true);
-        }
-        if self.catalog.lock().unwrap().describe(table).is_none() {
-            return Ok(false);
-        }
-        let stored = self.with_table(table, |t| t.scan())?;
-        Ok(rows.iter().all(|row| stored.iter().any(|one| one == row)))
     }
 }

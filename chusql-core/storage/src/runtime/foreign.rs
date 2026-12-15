@@ -117,7 +117,13 @@ impl Server {
     /// 按 WAL 顺序模拟该表最终状态
     fn reference_rows(&self, name: &str, ops: &[WalOp]) -> Result<Vec<Row>> {
         let mut rows = self.with_existing_table(name, |heap| heap.scan())?;
-        for op in ops.iter().filter(|op| op.table() == Some(name)) {
+        Self::apply_row_changes(&mut rows, ops.iter().filter(|op| op.table() == Some(name)));
+        Ok(rows)
+    }
+
+    /// 将单表的写入依次应用到已有行集
+    pub(super) fn apply_row_changes<'a>(rows: &mut Vec<Row>, ops: impl Iterator<Item = &'a WalOp>) {
+        for op in ops {
             match op {
                 WalOp::Insert { row, .. } => rows.push(row.clone()),
                 WalOp::InsertBatch { rows: batch, .. } => rows.extend_from_slice(batch),
@@ -135,7 +141,6 @@ impl Server {
                 _ => {}
             }
         }
-        Ok(rows)
     }
 
     /// 用提交时的父键集合检查子行，拒绝悬空引用

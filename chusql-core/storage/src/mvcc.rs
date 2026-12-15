@@ -1047,6 +1047,37 @@ impl Mvcc {
         Ok(true)
     }
 
+    /// 按表名核对重放所用的对象身份和版本
+    pub(crate) fn recovery_snapshot(
+        &self,
+        table: &str,
+        object_id: Option<u64>,
+    ) -> io::Result<Option<TableSnapshot>> {
+        if !self.path.try_exists()? {
+            return Err(io::Error::other("missing MVCC base for WAL append"));
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
+        let durable = &state.durable;
+        let Some((&id, history)) = durable
+            .tables
+            .iter()
+            .find(|(_, h)| h.live && h.schema.table == table)
+        else {
+            // 首次插入可同时在目录中登记新表。
+            return Ok(None);
+        };
+        if Some(id) != object_id {
+            return Err(io::Error::other("WAL append object id mismatch"));
+        }
+        Ok(Some(TableSnapshot {
+            history: Arc::clone(history),
+            csn: durable.csn,
+        }))
+    }
+
     /// 为影子堆固定单表版本
     pub(crate) fn table_snapshot(&self, id: u64) -> io::Result<TableSnapshot> {
         let state = self

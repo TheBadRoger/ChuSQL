@@ -23,6 +23,8 @@ mod migration;
 #[cfg(test)]
 mod migration_tests;
 mod recovery;
+#[cfg(test)]
+mod recovery_tests;
 mod requests;
 
 struct Server {

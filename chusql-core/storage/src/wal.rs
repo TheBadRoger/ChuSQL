@@ -28,6 +28,8 @@ const OP_CREATE_INDEX: u8 = 13;
 const OP_DROP_INDEX: u8 = 14;
 const OP_MIGRATE: u8 = 15;
 const OP_SWITCH_SCHEMA: u8 = 16;
+// 组内操作必须等到提交帧。旧版独立操作没有此位。
+const GROUPED: u8 = 0x80;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SchemaSwitch {
@@ -108,6 +110,15 @@ pub enum WalOp {
 }
 
 impl WalOp {
+    /// 按写入顺序借用单条或批量追加的行
+    pub(crate) fn inserted_rows(&self) -> Option<&[Row]> {
+        match self {
+            Self::Insert { row, .. } => Some(std::slice::from_ref(row)),
+            Self::InsertBatch { rows, .. } => Some(rows),
+            _ => None,
+        }
+    }
+
     /// 返回单表操作的目标，账号组另行展开
     pub(crate) fn table(&self) -> Option<&str> {
         match self {
@@ -287,7 +298,7 @@ impl Wal {
 
     /// 追加一条并 fsync
     pub fn append(&self, op: &WalOp) -> io::Result<()> {
-        let bytes = self.encode_next(op)?;
+        let bytes = encode(op, self.take_lsn()?, false)?;
         self.write_at_end(&bytes)
     }
 
@@ -295,10 +306,16 @@ impl Wal {
     pub fn append_group(&self, ops: &[WalOp]) -> io::Result<u64> {
         let mut frames = Vec::new();
         for op in ops {
-            frames.extend_from_slice(&self.encode_next(op)?);
+            if matches!(op, WalOp::Commit) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unexpected commit inside WAL group",
+                ));
+            }
+            frames.extend_from_slice(&encode(op, self.take_lsn()?, true)?);
         }
         let commit_lsn = self.take_lsn()?;
-        frames.extend_from_slice(&encode(&WalOp::Commit, commit_lsn)?);
+        frames.extend_from_slice(&encode(&WalOp::Commit, commit_lsn, false)?);
         self.write_at_end(&frames)?;
         Ok(commit_lsn)
     }
@@ -335,6 +352,7 @@ impl Wal {
         f.read_to_end(&mut buf)?;
         let mut frames = Vec::new();
         let mut offset = 0usize;
+        let mut group_start = None;
         while offset + 4 <= buf.len() {
             let body_len = u32::from_le_bytes([
                 buf[offset],
@@ -347,12 +365,27 @@ impl Wal {
                 break;
             }
             match decode_body(&buf[offset + 4..end]) {
-                Ok((lsn, op)) => {
+                Ok((lsn, op, grouped)) => {
+                    if op == WalOp::Commit {
+                        group_start = None;
+                    } else if grouped {
+                        group_start.get_or_insert((frames.len(), offset));
+                    } else if group_start.is_some() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "ungrouped operation inside WAL group",
+                        ));
+                    }
                     frames.push((lsn, op, offset, end));
                     offset = end;
                 }
                 Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
             }
+        }
+        // 只剩首帧时也不能进入旧版单条提交的兼容分支。
+        if let Some((count, start)) = group_start {
+            frames.truncate(count);
+            offset = start;
         }
         Ok((frames, offset))
     }
@@ -408,12 +441,6 @@ impl Wal {
             .ok_or_else(|| io::Error::other("WAL LSN exhausted"))?;
         Ok(lsn)
     }
-
-    /// 编一条带新 LSN 的记录
-    fn encode_next(&self, op: &WalOp) -> io::Result<Vec<u8>> {
-        let lsn = self.take_lsn()?;
-        encode(op, lsn)
-    }
 }
 
 /// 已提交的记录：提交标记前的整组；无标记的单条按旧格式算已提交
@@ -427,7 +454,7 @@ pub fn committed_ops(records: &[(u64, WalOp)]) -> Vec<(u64, WalOp)> {
             pending.push((*lsn, op.clone()));
         }
     }
-    if pending.len() == 1 {
+    if records.len() == 1 && pending.len() == 1 {
         out.append(&mut pending);
     }
     out
@@ -450,7 +477,7 @@ fn truncate(f: &mut File) -> io::Result<()> {
 }
 
 /// 把操作编成字节
-fn encode(op: &WalOp, lsn: u64) -> io::Result<Vec<u8>> {
+fn encode(op: &WalOp, lsn: u64, grouped: bool) -> io::Result<Vec<u8>> {
     let (op_type, table, payload) = match op {
         WalOp::Migrate { table, .. } => (OP_MIGRATE, table.clone(), serde_json::to_vec(op).map_err(io::Error::other)?),
         WalOp::HideColumn { table, column, schema_version } => (OP_HIDE_COLUMN, table.clone(),
@@ -520,7 +547,7 @@ fn encode(op: &WalOp, lsn: u64) -> io::Result<Vec<u8>> {
 
     let mut body = Vec::with_capacity(8 + 1 + 2 + table_bytes.len() + payload.len());
     body.extend_from_slice(&lsn.to_le_bytes());
-    body.push(op_type);
+    body.push(if grouped { op_type | GROUPED } else { op_type });
     body.extend_from_slice(&(table_bytes.len() as u16).to_le_bytes());
     body.extend_from_slice(table_bytes);
     body.extend_from_slice(&payload);
@@ -532,14 +559,14 @@ fn encode(op: &WalOp, lsn: u64) -> io::Result<Vec<u8>> {
 }
 
 /// 从一个帧体解出 LSN 与操作
-fn decode_body(body: &[u8]) -> Result<(u64, WalOp), String> {
+fn decode_body(body: &[u8]) -> Result<(u64, WalOp, bool), String> {
     if body.len() < 8 + 1 + 2 {
         return Err("body too short".into());
     }
     let lsn = u64::from_le_bytes([
         body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
     ]);
-    let op_type = body[8];
+    let op_type = body[8] & !GROUPED;
     let table_len = u16::from_le_bytes([body[9], body[10]]) as usize;
     if body.len() < 11 + table_len {
         return Err("table name truncated".into());
@@ -568,7 +595,10 @@ fn decode_body(body: &[u8]) -> Result<(u64, WalOp), String> {
                 _ => return Err("invalid migration WAL".into()),
             }
         }
-        OP_COMMIT => WalOp::Commit,
+        OP_COMMIT if body[8] == OP_COMMIT && table.is_empty() && payload.is_empty() => {
+            WalOp::Commit
+        }
+        OP_COMMIT => return Err("invalid WAL commit frame".into()),
         OP_HIDE_COLUMN => {
             let value: serde_json::Value = serde_json::from_slice(payload)
                 .map_err(|e| format!("bad hide_column payload: {e}"))?;
@@ -707,5 +737,5 @@ fn decode_body(body: &[u8]) -> Result<(u64, WalOp), String> {
         }
         other => return Err(format!("unknown op type: {}", other)),
     };
-    Ok((lsn, op))
+    Ok((lsn, op, body[8] & GROUPED != 0))
 }
