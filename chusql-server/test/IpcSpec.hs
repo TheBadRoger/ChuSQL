@@ -573,6 +573,62 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         (qrRows <$> mustSql session "SELECT id, code, qty, total FROM items")
             `shouldReturn` [[VInt 2, VInt 10, VInt 2, VInt 0], [VInt 1, VInt 20, VInt 4, VInt 5]]
 
+    it "stages only matching rows and columns for ranges, id lists and duplicate unkeyed rows" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        mustRun (beStatement alpha "CREATE TABLE items (id INT PRIMARY KEY, qty INT, note TEXT)")
+        mustRun (beStatement alpha "INSERT INTO items (id, qty, note) VALUES (3, 3, 'c'), (1, 1, 'a'), (2, 2, 'b'), (4, 4, 'd')")
+        mustRun (beStatement alpha "CREATE TABLE logs (k INT, qty INT, note TEXT)")
+        mustRun (beStatement alpha "INSERT INTO logs (k, qty, note) VALUES (1, 2, 'x'), (2, 3, 'y'), (1, 2, 'x'), (1, 2, 'z')")
+        transfers <- newIORef []
+        -- | 核对局部读列与提交预览行数
+        let record tables = modifyIORef' transfers (++ [[sort (map fst row) | (_, table) <- tables, row <- tableRows table]])
+            -- | 各工作库共用传输记录
+            tracked backend =
+                backend
+                    { beReadTransaction = \budget token names slice -> do
+                        result <- beReadTransaction backend budget token names slice
+                        mapM_ record result
+                        pure result
+                    , bePreviewTransaction = \token names partial -> do
+                        result <- bePreviewTransaction backend token names partial
+                        mapM_ (record . snd) result
+                        pure result
+                    , beWithDatabase = tracked . beWithDatabase backend
+                    }
+        settings <- tempSettingsPath "batch-writes"
+        session <- newSession (tracked alpha) (T.pack testDatabaseName) settings
+        _ <- mustSql session "USE alpha"
+        _ <- mustSql session "UPDATE items SET qty = qty + 1, qty = qty + 2 WHERE id >= 2 AND id < 4"
+        _ <- mustSql session "DELETE FROM items WHERE id IN (4, 1, 4, 99)"
+        _ <- mustSql session "UPDATE logs SET qty = qty + 5 WHERE k = 1"
+        readIORef transfers `shouldReturn`
+            [ replicate 2 ["id", "qty"], replicate 2 ["id", "note", "qty"]
+            , replicate 2 ["id"], []
+            , replicate 3 ["k", "qty"], replicate 3 ["k", "note", "qty"]
+            ]
+        failed <- runStatementCoded session "UPDATE items SET qty = 10 / (id - 2) WHERE id >= 2 AND id <= 3"
+        failureMessage failed `shouldSatisfy` T.isInfixOf "division by zero"
+        (qrRows <$> mustSql session "SELECT id, qty, note FROM items")
+            `shouldReturn` [[VInt 3, VInt 6, VStr "c"], [VInt 2, VInt 5, VStr "b"]]
+        _ <- mustSql session "BEGIN"
+        _ <- mustSql session "SAVEPOINT initial"
+        _ <- mustSql session "DELETE FROM logs WHERE k = 1"
+        (qrRows <$> mustSql session "SELECT note FROM logs") `shouldReturn` [[VStr "y"]]
+        _ <- mustSql session "ROLLBACK TO initial"
+        (qrRows <$> mustSql session "SELECT qty, note FROM logs")
+            `shouldReturn` [[VInt 3, VStr "y"], [VInt 7, VStr "x"], [VInt 7, VStr "x"], [VInt 7, VStr "z"]]
+        _ <- mustSql session "COMMIT"
+        _ <- mustSql session "BEGIN"
+        _ <- mustSql session "UPDATE logs SET qty = qty + 2 WHERE k = 1"
+        _ <- mustSql session "SAVEPOINT edited"
+        _ <- mustSql session "DELETE FROM logs WHERE k = 1"
+        _ <- mustSql session "ROLLBACK TO edited"
+        _ <- mustSql session "COMMIT"
+        (qrRows <$> mustSql session "SELECT qty, note FROM logs")
+            `shouldReturn` [[VInt 3, VStr "y"], [VInt 9, VStr "x"], [VInt 9, VStr "x"], [VInt 9, VStr "z"]]
+
     it "restores partial deletes across savepoints and merges independent point writes" $ withIpcStorage $ do
         base <- ipcBackend
         mustRun (beStatement base "CREATE DATABASE alpha")

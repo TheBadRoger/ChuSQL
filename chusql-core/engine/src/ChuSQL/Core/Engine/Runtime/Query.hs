@@ -5,6 +5,7 @@ module ChuSQL.Core.Engine.Runtime.Query (
     bindQuery,
     bindSnapshotQuery,
     querySlice,
+    snapshotRange,
     executeQueryM,
     executeQueryWithBudgetM,
     defaultQueryMemoryBytes,
@@ -104,14 +105,21 @@ snapshotSlice db plan = case plan of
     source _ (BoundSort items child) | not (any (hasSubquery . fst) items) = source Nothing child
     source limit@(Just _) (Scan _ table _) = Just (table, SnapshotSlice Nothing limit)
     source limit (Filter predicate (Scan alias table _)) = do
-        let bounds = scanBounds db alias table
-        (name, lo, hi) <- case predicate of
-            And a b -> bounds predicate <|> bounds (And b a)
-            _ -> bounds predicate
-        column <- lookup table db >>= lookup name . tableCols
-        guard (all (matches (columnType column) . fst) lo && all (matches (columnType column) . fst) hi)
-        Just (table, SnapshotSlice (Just (SnapshotRange name lo hi)) limit)
+        range <- snapshotRange db alias table predicate
+        Just (table, SnapshotSlice (Just range) limit)
     source _ _ = Nothing
+
+-- | 读写共用单列区间及边界类型检查
+snapshotRange :: Database -> Maybe String -> String -> Expr -> Maybe SnapshotRange
+snapshotRange db alias table predicate = do
+    let bounds = scanBounds db alias table
+    (name, lo, hi) <- case predicate of
+        And a b -> bounds predicate <|> bounds (And b a)
+        _ -> bounds predicate
+    column <- lookup table db >>= lookup name . tableCols
+    guard (all (matches (columnType column) . fst) lo && all (matches (columnType column) . fst) hi)
+    Just (SnapshotRange name lo hi)
+  where
     -- | 只接受存储键顺序与 SQL 比较一致的类型
     matches ty VInt{} = ty `elem` [CInt, CBigInt, CSmallInt]
     matches CStr VStr{} = True

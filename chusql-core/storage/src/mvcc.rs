@@ -376,6 +376,94 @@ fn point_change(state: &State, tx: &Transaction, ops: &[StorageOp]) -> Option<Ch
     })
 }
 
+/// 按原行序定位键集合或单列范围中的快照版本
+fn targets<'a>(
+    history: &'a History,
+    snapshot: u64,
+    schema: &TableSchemaWire,
+    target: &SnapshotSlice,
+) -> io::Result<Vec<(u64, &'a Version)>> {
+    let mut selected = Vec::new();
+    match (&target.ids, &target.range, target.limit) {
+        (Some(ids), None, None) => {
+            if !schema
+                .columns
+                .iter()
+                .any(|c| c.name == "id" && integer_type(&c.ty))
+            {
+                return Err(io::Error::other("snapshot keys require integer id"));
+            }
+            let keys: HashSet<_> = ids.iter().copied().collect();
+            if snapshot >= history.changed && keys.iter().all(|k| history.ids.get(k) != Some(&None))
+            {
+                for key in keys {
+                    if let Some(&Some(id)) = history.ids.get(&key) {
+                        let v = history
+                            .version(id, snapshot)
+                            .ok_or_else(|| io::Error::other("missing snapshot key"))?;
+                        selected.push((id, v));
+                    }
+                }
+            } else {
+                selected.extend(versions(history, snapshot).filter(|(_, v)| {
+                    v.row
+                        .get("id")
+                        .and_then(scalar_int)
+                        .is_some_and(|k| keys.contains(&k))
+                }));
+            }
+        }
+        (None, Some(range), None) => {
+            let bounds = snapshot_range(schema, range)?;
+            selected.extend(versions(history, snapshot).filter(|(_, v)| bounds.matches(&v.row)));
+        }
+        _ => return Err(io::Error::other("invalid snapshot write target")),
+    }
+    selected.sort_unstable_by_key(|(id, v)| (v.order, *id));
+    Ok(selected)
+}
+
+/// 按快照行号合并投影更新，空集删除全部命中行
+fn patch_change(
+    history: &History,
+    snapshot: u64,
+    schema: &TableSchemaWire,
+    target: &SnapshotSlice,
+    rows: &[Row],
+) -> io::Result<Change> {
+    let selected = targets(history, snapshot, schema, target)?;
+    if !rows.is_empty() && selected.len() != rows.len() {
+        return Err(io::Error::other("snapshot patch row count mismatch"));
+    }
+    let mut removed = BTreeSet::new();
+    let mut appended = Vec::new();
+    for (index, (id, old)) in selected.into_iter().enumerate() {
+        if let Some(fields) = rows.get(index) {
+            if fields
+                .keys()
+                .any(|name| !schema.columns.iter().any(|c| c.name == *name))
+            {
+                return Err(io::Error::other("unknown snapshot patch column"));
+            }
+            if fields
+                .iter()
+                .all(|(key, value)| old.row.get(key) == Some(value))
+            {
+                continue;
+            }
+            let mut row = old.row.clone();
+            row.extend(fields.clone());
+            appended.push(row);
+        }
+        removed.insert(id);
+    }
+    Ok(Change {
+        table: schema.object_id,
+        removed,
+        appended,
+    })
+}
+
 /// 将事务最终行集映射到快照中的稳定行编号
 fn plans(state: &State, token: &str, ops: &[StorageOp]) -> io::Result<Vec<Change>> {
     let tx = state
@@ -386,34 +474,45 @@ fn plans(state: &State, token: &str, ops: &[StorageOp]) -> io::Result<Vec<Change
         return Ok(vec![change]);
     }
     let mut edited: BTreeMap<u64, Vec<Row>> = BTreeMap::new();
+    let mut patches = BTreeMap::new();
     for op in ops {
-        let name = match op {
-            StorageOp::Upsert { table, .. }
-            | StorageOp::Delete { table, .. }
-            | StorageOp::Replace { table, .. } => table,
-        };
         let schema = tx
             .schemas
             .iter()
-            .find(|schema| schema.table == *name)
+            .find(|schema| schema.table == op.table())
             .ok_or_else(|| io::Error::other("unknown transaction table"))?;
         let history =
             state.durable.tables.get(&schema.object_id).ok_or_else(|| {
                 io::Error::other("serialization_failure: transaction table removed")
             })?;
-        let rows = edited.entry(schema.object_id).or_insert_with(|| {
-            if matches!(op, StorageOp::Replace { .. }) {
-                return Vec::new();
-            }
+        if patches.contains_key(&schema.object_id) {
+            return Err(io::Error::other("mixed snapshot patch"));
+        }
+        let original = || {
             visible(history, tx.snapshot)
                 .into_iter()
                 .map(|(_, v)| v.row.clone())
                 .collect()
-        });
+        };
         match op {
-            StorageOp::Replace { rows: incoming, .. } => *rows = incoming.clone(),
-            StorageOp::Upsert { rows: incoming, .. } => rows.extend(incoming.iter().cloned()),
+            StorageOp::Patch { target, rows, .. } => {
+                if edited.contains_key(&schema.object_id) {
+                    return Err(io::Error::other("mixed snapshot patch"));
+                }
+                patches.insert(
+                    schema.object_id,
+                    patch_change(history, tx.snapshot, schema, target, rows)?,
+                );
+            }
+            StorageOp::Replace { rows, .. } => {
+                edited.insert(schema.object_id, rows.clone());
+            }
+            StorageOp::Upsert { rows, .. } => edited
+                .entry(schema.object_id)
+                .or_insert_with(original)
+                .extend(rows.iter().cloned()),
             StorageOp::Delete { ids, .. } => {
+                let rows = edited.entry(schema.object_id).or_insert_with(original);
                 let mut keys: HashSet<_> = ids.iter().copied().collect();
                 rows.retain(|row| {
                     !row.get("id")
@@ -451,6 +550,7 @@ fn plans(state: &State, token: &str, ops: &[StorageOp]) -> io::Result<Vec<Change
                 appended,
             })
         })
+        .chain(patches.into_values().map(Ok))
         .collect()
 }
 
@@ -499,6 +599,85 @@ fn merged_ops(state: &State, token: &str) -> io::Result<Vec<StorageOp>> {
         }
     }
     Ok(result)
+}
+
+/// 按校验范围返回变更行或完整的最终行集
+fn preview_rows(
+    state: &State,
+    tx: &Transaction,
+    schemas: &[TableSchemaWire],
+    ops: &[StorageOp],
+    changed_only: bool,
+) -> io::Result<TableRows> {
+    // 新行只沿用被移除行的唯一值时，不会与未改动的行冲突。
+    if changed_only
+        && let [schema] = schemas
+        && let [change] = tx.plan.as_slice()
+        && change.table == schema.object_id
+        && schema
+            .columns
+            .iter()
+            .filter(|c| c.unique || c.primary_key || c.name == "id")
+            .all(|c| {
+                let prior: HashSet<_> = change
+                    .removed
+                    .iter()
+                    .filter_map(|&id| {
+                        state.durable.tables[&change.table]
+                            .version(id, tx.snapshot)?
+                            .row
+                            .get(&c.name)
+                    })
+                    .collect();
+                change
+                    .appended
+                    .iter()
+                    .all(|row| row.get(&c.name).is_none_or(|v| prior.contains(v)))
+            })
+    {
+        return Ok(vec![(schema.table.clone(), change.appended.clone())]);
+    }
+    let mut tables: BTreeMap<_, _> = schemas
+        .iter()
+        .map(|schema| {
+            let rows = state
+                .durable
+                .tables
+                .get(&schema.object_id)
+                .map(|history| {
+                    visible(history, state.durable.csn)
+                        .into_iter()
+                        .map(|(_, v)| v.row.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (schema.table.clone(), rows)
+        })
+        .collect();
+    for op in ops {
+        match op {
+            StorageOp::Patch { .. } => return Err(io::Error::other("unresolved MVCC patch")),
+            StorageOp::Replace { table, rows } => {
+                tables.insert(table.clone(), rows.clone());
+            }
+            StorageOp::Upsert { table, rows } => tables
+                .get_mut(table)
+                .ok_or_else(|| io::Error::other("transaction table missing"))?
+                .extend(rows.iter().cloned()),
+            StorageOp::Delete { table, ids } => {
+                let mut keys: HashSet<_> = ids.iter().copied().collect();
+                tables
+                    .get_mut(table)
+                    .ok_or_else(|| io::Error::other("transaction table missing"))?
+                    .retain(|row| {
+                        !row.get("id")
+                            .and_then(scalar_int)
+                            .is_some_and(|id| keys.remove(&id))
+                    });
+            }
+        }
+    }
+    Ok(tables.into_iter().collect())
 }
 
 /// 查找仍需保留的最早快照
@@ -699,6 +878,14 @@ fn snapshot_rows(
     Ok(rows)
 }
 
+/// 快照集合和区间共用整数键类型
+fn integer_type(ty: &str) -> bool {
+    matches!(
+        ty.trim().to_ascii_lowercase().as_str(),
+        "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8"
+    )
+}
+
 /// 在事务结构上检查边界类型，拒绝无法编码的比较
 fn snapshot_range<'a>(
     schema: &TableSchemaWire,
@@ -711,7 +898,7 @@ fn snapshot_range<'a>(
         .ok_or_else(|| io::Error::other("unknown snapshot range column"))?;
     let ty = column.ty.trim().to_ascii_lowercase();
     let valid = |(value, _): &(serde_json::Value, bool)| match ty.as_str() {
-        "int" | "integer" | "bigint" | "smallint" | "int2" | "int4" | "int8" => value.is_i64(),
+        _ if integer_type(&ty) => value.is_i64(),
         "str" | "text" | "string" | "varchar" => value.is_string(),
         _ => ty.starts_with("varchar(") && value.is_string(),
     };
@@ -1388,6 +1575,7 @@ impl Mvcc {
                     (
                         Some(ranges),
                         Some(SnapshotSlice {
+                            ids: None,
                             range: Some(range),
                             limit: None,
                         }),
@@ -1417,6 +1605,15 @@ impl Mvcc {
                 .ok_or_else(|| io::Error::other("transaction history missing"))?;
             let selected = columns.get(name).map(Vec::as_slice);
             if let Some(slice) = slice {
+                if slice.ids.is_some() {
+                    let mut rows = Vec::new();
+                    for (_, version) in targets(history, tx.snapshot, schema, slice)? {
+                        let row = project(&version.row, selected);
+                        charge_row(&mut budget, &row)?;
+                        rows.push(row);
+                    }
+                    return Ok((vec![schema.clone()], vec![(name.clone(), rows)]));
+                }
                 let range = slice
                     .range
                     .as_ref()
@@ -1617,71 +1814,14 @@ impl Mvcc {
             .ok_or_else(|| io::Error::other("transaction no longer exists"))?;
         validate(&state, token, !tx.plan.is_empty())?;
         let ops = merged_ops(&state, token)?;
-        // 单键修改不改变其他唯一键时，只需复核变更行的行级约束。
-        let partial = if changed_only
-            && let [schema] = schemas.as_slice()
-            && let Some(change) = point_change(&state, tx, &ops)
-            && change.table == schema.object_id
-            && let Some(&id) = change.removed.first()
-            && let Some(old) = state.durable.tables[&change.table].version(id, tx.snapshot)
-        {
-            change.appended.iter().all(|row| {
-                schema
-                    .columns
-                    .iter()
-                    .filter(|c| c.unique || c.primary_key)
-                    .all(|c| row.get(&c.name) == old.row.get(&c.name))
-            })
-        } else {
-            false
-        };
-        let mut tables: BTreeMap<_, _> = schemas
-            .iter()
-            .map(|schema| {
-                let rows = state
-                    .durable
-                    .tables
-                    .get(&schema.object_id)
-                    .filter(|_| !partial)
-                    .map(|history| {
-                        visible(history, state.durable.csn)
-                            .into_iter()
-                            .map(|(_, v)| v.row.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (schema.table.clone(), rows)
-            })
-            .collect();
-        for op in &ops {
-            match op {
-                StorageOp::Replace { table, rows } => {
-                    tables.insert(table.clone(), rows.clone());
-                }
-                StorageOp::Upsert { table, rows } => tables
-                    .get_mut(table)
-                    .ok_or_else(|| io::Error::other("transaction table missing"))?
-                    .extend(rows.iter().cloned()),
-                StorageOp::Delete { table, ids } => {
-                    let mut keys: HashSet<_> = ids.iter().copied().collect();
-                    tables
-                        .get_mut(table)
-                        .ok_or_else(|| io::Error::other("transaction table missing"))?
-                        .retain(|row| {
-                            !row.get("id")
-                                .and_then(scalar_int)
-                                .is_some_and(|id| keys.remove(&id))
-                        });
-                }
-            }
-        }
+        let tables = preview_rows(&state, tx, &schemas, &ops, changed_only)?;
         let csn = state.durable.csn;
         state
             .transactions
             .get_mut(token)
             .ok_or_else(|| io::Error::other("transaction missing"))?
             .preview = Some((csn, ops.into()));
-        Ok(tables.into_iter().collect())
+        Ok(tables)
     }
 
     /// 提交前复查版本、锁覆盖和串行化读取
@@ -1705,15 +1845,10 @@ impl Mvcc {
             None => merged_ops(&state, token)?.into(),
         };
         for op in ops.iter() {
-            let table = match op {
-                StorageOp::Upsert { table, .. }
-                | StorageOp::Delete { table, .. }
-                | StorageOp::Replace { table, .. } => table,
-            };
             let schema = tx
                 .schemas
                 .iter()
-                .find(|schema| schema.table == *table)
+                .find(|schema| schema.table == op.table())
                 .ok_or_else(|| io::Error::other("unknown transaction table"))?;
             if !tx.held.contains_key(&Key::Table(schema.object_id)) {
                 return Err(io::Error::other("transaction write has no locks"));

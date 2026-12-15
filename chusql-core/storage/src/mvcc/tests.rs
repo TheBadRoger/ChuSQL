@@ -48,6 +48,7 @@ fn point_reads_follow_snapshot_and_project_after_matching() -> io::Result<()> {
     let names = ["items".into()];
     let columns = HashMap::from([("items".into(), vec!["name".into()])]);
     let point = |id| SnapshotSlice {
+        ids: None,
         range: Some(SnapshotRange {
             column: "id".into(),
             lo: Some((json!(id), true)),
@@ -126,6 +127,7 @@ fn wide_slice_keeps_heap_order_and_validates_bounds() -> io::Result<()> {
     let names = ["items".into()];
     let columns = HashMap::from([("items".into(), vec!["name".into()])]);
     let slice = |upper| SnapshotSlice {
+        ids: None,
         range: Some(SnapshotRange {
             column: "id".into(),
             lo: None,
@@ -187,6 +189,7 @@ fn snapshot_budget_is_shared_and_resets_after_failure() -> io::Result<()> {
     assert_eq!(result[1].1.len(), 2);
     mvcc.publish(2, vec![(schema(), rows("new", "values"))])?;
     let prefix = SnapshotSlice {
+        ids: None,
         range: None,
         limit: Some(1),
     };
@@ -408,6 +411,44 @@ fn snapshots_merge_disjoint_rows_and_survive_restart() -> io::Result<()> {
     assert_eq!(csn, 3);
     assert_eq!(latest, merged);
     Ok(())
+}
+
+/// 集合去重后按快照行序定位，改键后拒绝覆盖
+#[test]
+fn patch_resolves_snapshot_order_and_rejects_rekey() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mvcc = Mvcc::open(directory.path())?;
+    let initial = rows("a", "b");
+    mvcc.publish(1, vec![(schema(), initial.clone())])?;
+    let (token, _, _) = mvcc.begin_selected(vec![schema()], false, Some(&[]))?;
+    let target = SnapshotSlice {
+        ids: Some(vec![2, 1, 2, 99]),
+        range: None,
+        limit: None,
+    };
+    let patch = |rows| StorageOp::Patch {
+        table: "items".into(),
+        target: target.clone(),
+        rows,
+    };
+    assert!(mvcc.lock(&token, &[patch(vec![Row::new()])], &[]).is_err());
+    let invalid = serde_json::from_value(json!([{"unknown":1},{}]))?;
+    assert!(mvcc.lock(&token, &[patch(invalid)], &[]).is_err());
+    let mut moved = initial.clone();
+    moved[0].insert("id".into(), json!(3));
+    mvcc.publish(2, vec![(schema(), moved)])?;
+    let (_, selected) = mvcc.read(
+        None,
+        &token,
+        &["items".into()],
+        &HashMap::new(),
+        Some(&target),
+        no_lookup,
+    )?;
+    assert_eq!(selected[0].1, initial);
+    let err = mvcc.lock(&token, &[patch(Vec::new())], &[]).unwrap_err();
+    assert!(err.to_string().contains("serialization_failure"));
+    mvcc.finish(&token)
 }
 
 /// 同键发布保留旧快照与稳定行号，重新暂存使预览失效
@@ -747,6 +788,7 @@ fn serializable_tracks_predicates_and_empty_ranges() -> io::Result<()> {
             hi: Some((json!(upper), true)),
         };
         let slice = SnapshotSlice {
+            ids: None,
             range: Some(range),
             limit: None,
         };

@@ -5,8 +5,9 @@ use std::collections::HashMap;
 
 pub type Row = HashMap<String, serde_json::Value>;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SnapshotSlice {
+    pub ids: Option<Vec<i64>>,
     pub range: Option<SnapshotRange>,
     pub limit: Option<usize>,
 }
@@ -308,8 +309,26 @@ pub enum StorageOp {
     Upsert { table: String, rows: Vec<Row> },
     /// 按行 id 删除
     Delete { table: String, ids: Vec<i64> },
+    /// 按快照顺序覆盖指定列，空行集表示删除
+    Patch {
+        table: String,
+        target: SnapshotSlice,
+        rows: Vec<Row>,
+    },
     /// 整表替换（没有整数 id 的表只能这么提交）
     Replace { table: String, rows: Vec<Row> },
+}
+
+impl StorageOp {
+    /// 返回写操作的目标表
+    pub(crate) fn table(&self) -> &str {
+        match self {
+            Self::Upsert { table, .. }
+            | Self::Delete { table, .. }
+            | Self::Patch { table, .. }
+            | Self::Replace { table, .. } => table,
+        }
+    }
 }
 
 /// 检查存储表名和列名的字符集
@@ -345,9 +364,9 @@ impl Request {
             Self::ApplyTransaction { ops }
             | Self::MvccLock { ops, .. }
             | Self::MvccCommit { ops, .. } => ops.iter().all(|op| match op {
-                StorageOp::Upsert { rows, .. } | StorageOp::Replace { rows, .. } => {
-                    rows.iter().all(valid_row_columns)
-                }
+                StorageOp::Patch { rows, .. }
+                | StorageOp::Upsert { rows, .. }
+                | StorageOp::Replace { rows, .. } => rows.iter().all(valid_row_columns),
                 StorageOp::Delete { .. } => true,
             }),
             _ => true,

@@ -389,6 +389,7 @@ applyTransactionMemory ops db = foldl step (Right db) ops
     step acc op = do
         current <- acc
         case op of
+            TxnPatch{} -> Left "partial writes require an MVCC snapshot"
             TxnDelete name keys -> do
                 table <- lookupTable current name
                 pure (put (name, table{tableRows = deleteFirst (Set.fromList keys) (tableRows table)}) current)

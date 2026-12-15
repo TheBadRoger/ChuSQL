@@ -78,7 +78,7 @@ instance FromJSON SchemaColumn where
         SchemaColumn n t nullable def auto pk uniq chk <$> o .:? "references"
 
 -- | 单表快照先按区间筛选，再按原始行序截断
-data SnapshotSlice = SnapshotSlice (Maybe SnapshotRange) (Maybe Int) deriving (Show, Eq)
+data SnapshotSlice = SnapshotSlice (Maybe SnapshotRange) (Maybe Int) | SnapshotKeys [Int] deriving (Show, Eq)
 
 data SnapshotRange = SnapshotRange String (Maybe (Value, Bool)) (Maybe (Value, Bool)) deriving (Show, Eq)
 
@@ -90,6 +90,7 @@ instance ToJSON SnapshotRange where
 instance ToJSON SnapshotSlice where
     -- | 省略的范围或行数表示无限制
     toJSON (SnapshotSlice range limit) = object ["range" .= range, "limit" .= limit]
+    toJSON (SnapshotKeys ids) = object ["ids" .= ids]
 
 -- | 存储层请求
 data Request
@@ -144,6 +145,7 @@ data TxnOp
     = TxnUpsert String [Row]
     | TxnDelete String [Int]
     | TxnReplace String [Row]
+    | TxnPatch String SnapshotSlice [Row]
     deriving (Show, Eq)
 
 -- | 事务操作编码成 JSON
@@ -160,6 +162,8 @@ instance ToJSON TxnOp where
             , "table" .= t
             , "ids" .= ks
             ]
+    toJSON (TxnPatch t target rs) =
+        object ["op" .= ("patch" :: T.Text), "table" .= t, "target" .= target, "rows" .= map rowToJSON rs]
     toJSON (TxnReplace t rs) =
         object
             [ "op" .= ("replace" :: T.Text)

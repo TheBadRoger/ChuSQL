@@ -1,12 +1,11 @@
-module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writePoint, executeWriteM, validateTableRows, relatedTables, checkReferences) where
+module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writeSlice, executeWriteM, validateTableRows, relatedTables, checkReferences) where
 
 import ChuSQL.Core.Engine.Algebra.Eval (evalCondForRowM, evalExprM)
-import ChuSQL.Core.Engine.Algebra.Expr (evalCondForRow, evalExpr, hasSubquery)
-import ChuSQL.Core.Engine.Algebra.Optimize (scanBounds)
+import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, evalCondForRow, evalExpr, hasSubquery)
 import ChuSQL.Core.Engine.Domain
 import ChuSQL.Core.Engine.ForeignKey (checkReferences, relatedTables)
 import ChuSQL.Core.Engine.Runtime.Dependencies (domainDependencies, queryTables, typeDependencies, validateDependencies)
-import ChuSQL.Core.Engine.Runtime.Query (bindQuery, executeQueryM)
+import ChuSQL.Core.Engine.Runtime.Query (bindQuery, executeQueryM, snapshotRange)
 import ChuSQL.Core.Engine.Runtime.Relation (bindWriteColumns, columnLayout, orderRow, resolveColumnSlot)
 import ChuSQL.Core.Engine.Semantic (prepare, prepareCheckExpression)
 import ChuSQL.Core.Engine.Storage (MonadStorage (..))
@@ -14,9 +13,10 @@ import ChuSQL.Core.Engine.Storage.Memory (MemoryStorage (runMemoryStorage))
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Engine.Syntax.Parser (parseExpression)
 import ChuSQL.Core.Model
+import ChuSQL.Core.Protocol (SnapshotSlice (..))
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HS
-import Data.Maybe (mapMaybe)
+import Data.Maybe (isJust, mapMaybe)
 
 -- 引擎入口：检查语义、按语句分发执行，另有内存实现与泛型版本。
 
@@ -93,18 +93,32 @@ bindWrite db statement = case statement of
         _ -> []
 
 -- | 只缩小无需跨行校验或再次读表的写入
-writePoint :: Database -> Statement -> Maybe (String, Int)
-writePoint db statement = do
+writeSlice :: Database -> Statement -> Maybe (String, SnapshotSlice, Maybe [String])
+writeSlice db statement = do
     BoundWrite catalog [_] action <- either (const Nothing) Just (bindWrite db statement)
-    (target, predicate@Eq{}) <- case action of
+    (target, predicate, edits) <- case action of
         UpdateAction name (UpdatePlan _ assignments (Just condition) _ _)
-            | all local assignments -> Just (name, condition)
-        DeleteAction name _ (Just condition) -> Just (name, condition)
+            | all local assignments -> Just (name, condition, assignments)
+        DeleteAction name _ (Just condition) -> Just (name, condition, [])
         _ -> Nothing
-    ("id", Just (VInt key, True), _) <- scanBounds catalog Nothing target predicate
-    column <- lookup target catalog >>= lookup "id" . tableCols
-    if columnType column `elem` [CInt, CBigInt, CSmallInt] then Just (target, key) else Nothing
+    columns <- tableCols <$> lookup target catalog
+    slice <- case predicate of
+        InList (ColumnSlot _ "id") values False
+            | Just key <- lookup "id" columns
+            , columnType key `elem` [CInt, CBigInt, CSmallInt] -> SnapshotKeys <$> traverse integer values
+        _ -> do
+            bounds <- snapshotRange catalog Nothing target predicate
+            Just (SnapshotSlice (Just bounds) Nothing)
+    let used = "id" : colsInExpr predicate ++ concatMap inputs edits
+        selected = [name | (name, _) <- columns, name `elem` used]
+        full = length selected == length columns || (not (null edits) && any (isJust . columnCheck . snd) columns)
+    Just (target, slice, if full then Nothing else Just selected)
   where
+    -- | 保留逐项赋值的输入和输出
+    inputs (BoundAssignment _ name _ expression) = name : colsInExpr expression
+    -- | 只接受能精确传给整数索引的字面量
+    integer (LitInt key) = Just key
+    integer _ = Nothing
     -- | 改键或改唯一列时仍需检查整表
     local (BoundAssignment _ name column expression) =
         name /= "id" && not (columnUnique column || columnPrimaryKey column || hasSubquery expression)

@@ -619,11 +619,7 @@ impl Server {
     fn prepare_transaction(&self, ops: &[StorageOp]) -> std::io::Result<Vec<WalOp>> {
         let mut wal_ops = Vec::with_capacity(ops.len());
         for op in ops {
-            let table = match op {
-                StorageOp::Upsert { table, .. }
-                | StorageOp::Delete { table, .. }
-                | StorageOp::Replace { table, .. } => table,
-            };
+            let table = op.table();
             if blocked_table(table) {
                 return Err(std::io::Error::other("reserved system table"));
             }
@@ -631,6 +627,9 @@ impl Server {
                 return Err(std::io::Error::other("invalid table name"));
             }
             let mut wal_op = match op {
+                StorageOp::Patch { .. } => {
+                    return Err(std::io::Error::other("unresolved MVCC patch"));
+                }
                 StorageOp::Upsert { table, rows } => WalOp::InsertBatch {
                     table: table.clone(),
                     rows: rows.clone(),
