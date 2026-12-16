@@ -4,6 +4,7 @@ module ChuSQL.Core.Engine.Storage (
 ) where
 
 import ChuSQL.Core.Engine.Algebra.Budget (chargeRows)
+import ChuSQL.Core.Engine.Algebra.Sort (RowOrdering, sortWithin)
 import ChuSQL.Core.Model (Column, Database, Row, Table (..), Value (..))
 import Data.HashSet qualified as HS
 
@@ -15,6 +16,10 @@ data IndexResult
     deriving (Show, Eq)
 
 class (Monad m) => MonadStorage m where
+    -- | 纯存储默认只使用内存，IO 执行可借用临时文件
+    sortQueryRows :: Int -> Maybe Int -> RowOrdering -> [Row] -> m (Either String [Row])
+    sortQueryRows budget limit spec = pure . sortWithin budget limit spec
+
     -- \| 在实际读写前验证绑定依赖
     withSchemaGuard :: Database -> m (Either String a) -> m (Either String a)
     withSchemaGuard _ _ = pure (Left "bound schema guards are unavailable in this storage")

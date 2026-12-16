@@ -1,12 +1,50 @@
-module ChuSQL.Core.Engine.Storage.Memory (MemoryStorage (runMemoryStorage)) where
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
 
+module ChuSQL.Core.Engine.Storage.Memory (MemoryStorage (runMemoryStorage), runSnapshotQuery) where
+
+import ChuSQL.Core.Engine.Algebra.Sort (sortWithinIO)
 import ChuSQL.Core.Engine.ForeignKey (cascadeDelete, checkReferences)
 import ChuSQL.Core.Engine.Storage
 import ChuSQL.Core.Model
+import Control.Monad.IO.Class (liftIO)
+import Control.Monad.Trans.Reader (ReaderT, ask, asks, runReaderT)
 import Data.HashSet qualified as HS
 import Data.Word (Word64)
 
--- 内存实现：Database 上的状态，错误通道是 Either String。
+-- 内存写入使用纯状态，服务端只读快照允许排序使用临时文件。
+
+newtype SnapshotQuery a = SnapshotQuery (ReaderT Database IO a)
+    deriving (Functor, Applicative, Monad)
+
+-- | 查询只读取当前视图，不改变事务状态
+runSnapshotQuery :: SnapshotQuery a -> Database -> IO a
+runSnapshotQuery (SnapshotQuery action) = runReaderT action
+
+-- | 防止在只读快照中执行写操作
+readOnly :: SnapshotQuery (Either String ())
+readOnly = pure (Left "read-only query snapshot")
+
+instance MonadStorage SnapshotQuery where
+    -- | 快照在查询执行期间不可变
+    withSchemaGuard _ action = action
+    -- | 读取快照中已加载的表
+    scan name = SnapshotQuery (asks (fmap tableRows . (`lookupTable` name)))
+    -- | 返回同一事务视图
+    snapshot = SnapshotQuery (Right <$> ask)
+    -- | 在当前线程完成排序及临时文件清理
+    sortQueryRows budget limit spec rows = SnapshotQuery (liftIO (sortWithinIO budget limit spec rows))
+    -- | 禁止插入
+    insert _ _ = readOnly
+    -- | 禁止替换
+    replaceAll _ _ = readOnly
+    -- | 禁止建表
+    createTable _ _ = readOnly
+    -- | 禁止删表
+    dropTable _ = readOnly
+    -- | 禁止删列
+    dropColumn _ _ = readOnly
+    -- | 禁止替换结构
+    replaceSchema _ _ _ = readOnly
 
 newtype MemoryStorage a = MemoryStorage {runMemoryStorage :: Database -> Either String (a, Database)}
 

@@ -81,6 +81,7 @@ planHasDivision (Compute items x) = any (hasDivision . snd) items || planHasDivi
 planHasDivision (Project _ x) = planHasDivision x
 planHasDivision (Distinct x) = planHasDivision x
 planHasDivision (Sort _ x) = planHasDivision x
+planHasDivision (BoundSort items x) = any (hasDivision . fst) items || planHasDivision x
 planHasDivision (Limit _ x) = planHasDivision x
 planHasDivision (Derived _ _ x) = planHasDivision x
 planHasDivision _ = False
@@ -108,7 +109,8 @@ pushProject db need op
 -- | 在未绑定算子树中传递所需列
 pushProjectUnbound :: Database -> [String] -> RelOp -> RelOp
 pushProjectUnbound _ _ Unit = Unit
-pushProjectUnbound _ _ op@BoundSort{} = op
+pushProjectUnbound db need (BoundSort items x) =
+    BoundSort items (pushProjectUnbound db (need ++ concatMap (colsInExpr . fst) items) x)
 pushProjectUnbound _ _ op@BoundAggregate{} = op
 pushProjectUnbound db _ (Compute items x) = Compute items (pushProjectUnbound db (concatMap (colsInExpr . snd) items) x)
 pushProjectUnbound db _ (Aggregate keys aggs x) =
@@ -363,6 +365,7 @@ optimizeRelOp db = rewriteNode db . descend
     descend (Aggregate keys aggs x) = Aggregate keys aggs (optimizeRelOp db x)
     descend (Distinct x) = Distinct (optimizeRelOp db x)
     descend (Sort spec x) = Sort spec (optimizeRelOp db x)
+    descend (BoundSort spec x) = BoundSort spec (optimizeRelOp db x)
     descend (Limit n x) = Limit n (optimizeRelOp db x)
     descend (Join kind l r c) = Join kind (optimizeRelOp db l) (optimizeRelOp db r) c
     descend (SemiJoin kind left right l r query) = SemiJoin kind left right (optimizeRelOp db l) (optimizeRelOp db r) query

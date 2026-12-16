@@ -7,12 +7,12 @@ import ChuSQL.Core.Engine.Algebra.Cost (tableMetaOf)
 import ChuSQL.Core.Engine.Algebra.Expr (evalCondForRow, evalExpr, hasSubquery, quantifiedCompare, subqueryColumns, subquerySlotsIn)
 import ChuSQL.Core.Engine.Algebra.Op
 import ChuSQL.Core.Engine.Algebra.Planner (translate)
-import ChuSQL.Core.Engine.Algebra.Sort (sortWithin)
+import ChuSQL.Core.Engine.Algebra.Sort (RowOrdering)
 import ChuSQL.Core.Engine.Builtin (aggregateArg, builtinOfExpr, inValues, invokeBuiltinOn, unsupportedAggregate)
 import ChuSQL.Core.Engine.Runtime.Relation (bindOptimizedRelOp, orderRow)
 import ChuSQL.Core.Engine.Storage (IndexResult (..), MonadStorage (..))
 import ChuSQL.Core.Engine.Storage.Memory (runMemoryStorage)
-import ChuSQL.Core.Engine.Syntax.AST (Expr (..), JoinKind (..), Materialization (..), SortDir, Subquery (..))
+import ChuSQL.Core.Engine.Syntax.AST (Expr (..), JoinKind (..), Materialization (..), Subquery (..))
 import ChuSQL.Core.Model
 import Control.Monad (filterM)
 import Control.Monad.Trans.Class (lift)
@@ -336,19 +336,21 @@ floatValue _ = False
 groupKey :: Row -> [Expr] -> Row -> Either String [Value]
 groupKey outer keys row = mapM (\key -> evalExpr key (row ++ outer)) keys
 
--- | 按分组键把行分组，保留分组首次出现的顺序
-groupRows :: Int -> Row -> [Expr] -> [Row] -> Either String [([Value], [Row])]
-groupRows _ _ [] rows = Right [([], rows)]
-groupRows budget outer keys rows = go budget rows HM.empty []
+-- | 分组内逐行累积，保留分组首次出现的顺序
+groupRows :: Int -> Row -> [Expr] -> Int -> (Row -> a -> a) -> a -> [Row] -> Either String [([Value], a)]
+groupRows budget outer keys extra add initial rows = go budget rows HM.empty []
   where
-    -- | 按首次出现顺序保留键，每行只占一个分组引用
-    go _ [] acc order = Right [(k, reverse (HM.lookupDefault [] k acc)) | k <- reverse order]
+    -- | 首行计入组头，后续按累积状态的增量计费
+    go _ [] acc order = Right [(k, HM.lookupDefault initial k acc) | k <- reverse order]
     go free (r : rs) acc order = do
         k <- groupKey outer keys r
-        let known = HM.member k acc
-            bytes = if known then 32 else foldl' (\n v -> n + 24 + valueBytes v) 128 k
-        next <- charge "group by" free bytes
-        go next rs (HM.insertWith (++) k [r] acc) (if known then order else k : order)
+        case HM.lookup k acc of
+            Nothing -> do
+                next <- charge "group by" free (foldl' (\n v -> n + 24 + valueBytes v) 128 k)
+                go next rs (HM.insert k (add r initial) acc) (k : order)
+            Just old -> do
+                next <- charge "group by" free extra
+                go next rs (HM.insert k (add r old) acc) order
 
 -- | 一个聚合算子在一组行上的结果，统一走内置函数权威
 evalAgg :: Row -> Expr -> [Row] -> Either String Value
@@ -369,8 +371,20 @@ oneGroup outer keys aggs (keyValues, rows) = do
 evalAggregate :: Int -> Row -> [(String, Expr)] -> [(String, Expr)] -> [Row] -> Either String [Row]
 evalAggregate budget outer keys aggs rows = do
     free <- chargeRows "aggregate input" budget rows
-    groups <- groupRows free outer (map snd keys) rows
-    rowsLimited budget maxBound (fmap Just . oneGroup outer (map fst keys) aggs) groups
+    case (keys, aggs) of
+        ([], _) -> oneGroup outer [] aggs ([], rows) >>= checkedRows budget "computed rows" . pure
+        (_, [(label, CountAll)]) -> do
+            groups <- groupRows free outer (map snd keys) 0 (const (+ 1)) 0 rows
+            -- | COUNT(*) 只需要每组的行数
+            let counted (values, n) = zip names values ++ [(label, VInt n)]
+            checkedRows budget "computed rows" (map counted groups)
+        _ -> do
+            groups <- groupRows free outer (map snd keys) 32 (:) [] rows
+            -- | 一般聚合保持组内参数的原始求值顺序
+            let evaluate (values, members) = oneGroup outer names aggs (values, reverse members)
+            rowsLimited budget maxBound (fmap Just . evaluate) groups
+  where
+    names = map fst keys
 
 -- | 绑定键：子查询引用的外层列在这一行上的取值
 bindingKey :: [Expr] -> Row -> Either String String
@@ -652,6 +666,10 @@ evalNode db outer (Compute items op) = do
         mapM (\(label, e) -> (,) label <$> evalExpr e (r ++ outer)) (zip (map fst items) es)
 evalNode db outer (Aggregate keys aggs op) =
     evalNode db outer (BoundAggregate [(name, Col name) | name <- keys] aggs op)
+-- | 缓存已计入预算，直接计数无需再复制带别名的行
+evalNode db _ (BoundAggregate [] [(label, CountAll)] (Derived Materialized _ op)) = do
+    cached <- cachedCte db op
+    pure (fmap (\rows -> [[(label, VInt (length rows))]]) cached)
 evalNode db outer (BoundAggregate keys aggs op) = do
     rows <- evalRelOpIn db outer op
     free <- gets remainingBytes
@@ -718,7 +736,7 @@ evalNode db outer (Derived mode mAlias op) = do
     rows <- case mode of
         Inline -> evalRelOpIn db outer op
         -- CTE 本体独立绑定，外层行和引用别名不参与缓存。
-        Materialized -> materialize (show ("cte", op)) (evalRelOpIn db [] op)
+        Materialized -> cachedCte db op
         Automatic -> materialize (show ("derived", op, outer)) (evalRelOpIn db outer op)
     pure (fmap (prefixRows mAlias) rows)
 evalNode db outer (SemiJoin kind left right l r query) = do
@@ -763,12 +781,16 @@ evalNode db outer (Join kind l r c) = do
                      in probe 0 ls []
                 _ -> nested
 
+-- | CTE 引用共享同一个独立绑定的结果
+cachedCte :: MonadStorage m => Database -> RelOp -> Execution m (Either String [Row])
+cachedCte db op = materialize (show ("cte", op)) (evalRelOpIn db [] op)
+
 -- | 在子树完成后按剩余预算建立排序键
-sorted :: (MonadStorage m) => Database -> Row -> RelOp -> Maybe Int -> Either [(String, SortDir)] ([(Expr, SortDir)], Row) -> Execution m (Either String [Row])
+sorted :: (MonadStorage m) => Database -> Row -> RelOp -> Maybe Int -> RowOrdering -> Execution m (Either String [Row])
 sorted db outer op limit ordering = do
     rows <- evalRelOpIn db outer op
     free <- gets remainingBytes
-    pure (rows >>= sortWithin free limit ordering)
+    either (pure . Left) (lift . sortQueryRows free limit ordering) rows
 
 -- | 扫描后按条件过滤（点查/范围查退化成扫描时用）
 scanFiltered ::

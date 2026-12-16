@@ -2,7 +2,7 @@
 
 module ChuSQL.Core.Engine.Algebra.Planner (translate) where
 
-import ChuSQL.Core.Engine.Algebra.Expr (aggregatesIn, colsInExpr)
+import ChuSQL.Core.Engine.Algebra.Expr (aggregatesIn, colsInExpr, hasSubquery)
 import ChuSQL.Core.Engine.Algebra.Op
 import ChuSQL.Core.Engine.Syntax.AST
 import Data.List (nub)
@@ -119,7 +119,11 @@ translate q = case q of
         Right
             ( case mapM named ordering of
                 Just spec -> projected (limited spec mLimit plan)
-                Nothing -> orderedProjection items' ordering mLimit plan
+                Nothing
+                    | any (hasSubquery . fst) ordering -> orderedProjection items' ordering mLimit plan
+                    | otherwise ->
+                        let sorted = BoundSort ordering plan
+                         in projected (maybe sorted (`Limit` sorted) mLimit)
             )
     _ -> Left "only SELECT is supported by translate"
   where

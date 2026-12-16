@@ -36,7 +36,7 @@ import qualified ChuSQL.Core.Engine.Error as E
 import ChuSQL.Core.Engine.Runtime.Dependencies (domainDependencies, queryTables, validateDependencies)
 import qualified ChuSQL.Core.Engine.Runtime.Query as Bound
 import ChuSQL.Core.Engine.Storage.IPC (TableInfo (..))
-import ChuSQL.Core.Engine.Storage.Memory (MemoryStorage (runMemoryStorage))
+import ChuSQL.Core.Engine.Storage.Memory (runSnapshotQuery)
 import ChuSQL.Core.Engine.Syntax.AST (Statement (..))
 import ChuSQL.Core.Engine.Syntax.Parser (parseStatement)
 import ChuSQL.Core.Model (Column (..), Database, Row, Table (..), TableIdentity (..), Value (..), lastTablePart)
@@ -741,10 +741,10 @@ runStaged session current db statement = case scopeDdl current statement of
         case bound of
             Left err -> pure (Left err)
             Right plan -> do
+                result <- runSnapshotQuery (Bound.executeQueryWithBudgetM (ssQueryMemory session) plan) db
                 pure $ do
-                    (result, staged) <- runMemoryStorage (Bound.executeQueryWithBudgetM (ssQueryMemory session) plan) db
                     rows <- result
-                    Right (staged, StatementResult (map fst (Bound.queryTypes plan)) rows)
+                    Right (db, StatementResult (map fst (Bound.queryTypes plan)) rows)
     Right scoped -> pure $ do
         (staged, rows) <- Engine.runStatement db scoped
         Right (staged, StatementResult (case rows of [] -> columnsFromStatement db statement; row : _ -> map fst row) rows)

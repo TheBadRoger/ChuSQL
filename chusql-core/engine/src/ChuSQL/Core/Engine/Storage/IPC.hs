@@ -34,6 +34,7 @@ module ChuSQL.Core.Engine.Storage.IPC (
 ) where
 
 import ChuSQL.Core.Engine.Algebra.Budget (charge, chargeRows, defaultQueryMemoryBytes)
+import ChuSQL.Core.Engine.Algebra.Sort (sortWithinIO)
 import ChuSQL.Core.Engine.Parallel (parallelShardLimit, poolRun, workerPool)
 import ChuSQL.Core.Engine.Storage
 import ChuSQL.Core.Engine.Storage.FFI (closeStorage, openStorage, storageRequest)
@@ -381,6 +382,9 @@ toWire (n, c) =
         }
 
 instance MonadStorage IPCStorage where
+    -- | 排序文件只在本次执行期间使用
+    sortQueryRows budget limit spec rows = IPCStorage (const (sortWithinIO budget limit spec rows))
+
     -- \| 将依赖守卫限定于本次执行环境
     withSchemaGuard dependencies action = IPCStorage $ \env ->
         runIPCStorageIn action env{envSchemaGuard = Just dependencies}

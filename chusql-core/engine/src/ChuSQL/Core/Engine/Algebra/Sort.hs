@@ -1,7 +1,8 @@
-module ChuSQL.Core.Engine.Algebra.Sort (sortRows, sortRowsTopK, sortBoundRows, sortWithin, compareValue) where
+module ChuSQL.Core.Engine.Algebra.Sort (sortRows, sortRowsTopK, sortBoundRows, RowOrdering, sortWithin, sortWithinIO, compareValue) where
 
 import ChuSQL.Core.Engine.Algebra.Budget (charge, chargeRows, defaultQueryMemoryBytes, valueBytes)
 import ChuSQL.Core.Engine.Algebra.Expr (evalExpr)
+import ChuSQL.Core.Engine.Algebra.ExternalSort (externalSort)
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Model
 import Data.List (sortBy)
@@ -52,8 +53,8 @@ sortRowsTopK spec k rows
     -- \| 行与它的排序键
     decorate row = (sortKey spec row, row)
     -- \| 按当前规格比较两行
-    cmp (left, _) (right, _) = compareKeys directions left right
-    directions = map snd spec
+    cmp (left, _) (right, _) = compareKeys dirs left right
+    dirs = map snd spec
     -- \| 逐层两两归并直到只剩一块
     reduce [] = []
     reduce [only] = only
@@ -81,34 +82,63 @@ chunksOf n = go
 sortBoundRows :: [(Expr, SortDir)] -> Row -> [Row] -> Either String [Row]
 sortBoundRows spec outer = sortWithin defaultQueryMemoryBytes Nothing (Right (spec, outer))
 
+type RowOrdering = Either [(String, SortDir)] ([(Expr, SortDir)], Row)
+
+data SortResult = Sorted [Row] | NeedRuns Int
+
+-- | 纯内存调用无法使用临时文件
+sortWithin :: Int -> Maybe Int -> RowOrdering -> [Row] -> Either String [Row]
+sortWithin budget limit ordering rows = do
+    result <- trySort budget limit ordering rows
+    case result of
+        Sorted output -> Right output
+        NeedRuns _ -> Left "query_memory_limit: sort keys"
+
+-- | 输入可容纳而键超限时使用外部归并
+sortWithinIO :: Int -> Maybe Int -> RowOrdering -> [Row] -> IO (Either String [Row])
+sortWithinIO budget limit ordering rows = case trySort budget limit ordering rows of
+    Left err -> pure (Left err)
+    Right (Sorted output) -> pure (Right output)
+    Right (NeedRuns free) -> externalSort budget free limit (rowKeys ordering) keyBytes (compareKeys (directions ordering)) rows
+
+-- | 两条排序路径共用方向和取键规则
+directions :: RowOrdering -> [SortDir]
+directions = either (map snd) (map snd . fst)
+
+-- | 保留缺列与绑定表达式各自的语义
+rowKeys :: RowOrdering -> Row -> Either String [Maybe Value]
+rowKeys (Left spec) row = Right (sortKey spec row)
+rowKeys (Right (spec, outer)) row = mapM (\(expression, _) -> Just <$> evalExpr expression (row ++ outer)) spec
+
+-- | 计入排序记录、键和变长载荷
+keyBytes :: [Maybe Value] -> Int
+keyBytes = foldl' (\n key -> n + 40 + maybe 0 valueBytes key) 80
+
 -- | 分批稳定保留前 k 行，全排序逐行校验键空间
-sortWithin :: Int -> Maybe Int -> Either [(String, SortDir)] ([(Expr, SortDir)], Row) -> [Row] -> Either String [Row]
-sortWithin budget limit ordering rows
-    | null directions = Right (take k rows)
+trySort :: Int -> Maybe Int -> RowOrdering -> [Row] -> Either String SortResult
+trySort budget limit ordering rows
+    | null dirs = Right (Sorted (take k rows))
     | otherwise = do
         free <- chargeRows "sort input" budget rows
         go free free [] [] 0 rows
   where
     k = maybe maxBound (max 0) limit
-    directions = either (map snd) (map snd . fst) ordering
-    -- | 保留缺列与绑定表达式各自的语义
-    keys row = case ordering of
-        Left spec -> Right (sortKey spec row)
-        Right (spec, outer) -> mapM (\(expression, _) -> Just <$> evalExpr expression (row ++ outer)) spec
+    dirs = directions ordering
     -- | 同键优先保留较早输入的行
-    compareRows (left, _, _) (right, _, _) = compareKeys directions left right
+    compareRows (left, _, _) (right, _, _) = compareKeys dirs left right
     -- | 归并时旧批次始终在新批次之前
     merge kept batch = take k (sortBy compareRows (kept ++ reverse batch))
     -- | 即使前缀已满也按输入顺序检查表达式错误
-    go _ _ kept batch _ [] = Right [row | (_, row, _) <- merge kept batch]
+    go _ _ kept batch _ [] = Right (Sorted [row | (_, row, _) <- merge kept batch])
     go capacity free kept batch count (row : rest) = do
-        values <- keys row
-        let bytes = foldl' (\n key -> n + 40 + maybe 0 valueBytes key) 80 values
-        available <- charge "sort keys" free bytes
-        let next = (values, row, bytes) : batch
-        if count + 1 < k
-            then go capacity available kept next (count + 1) rest
-            else do
-                let best = merge kept next
-                    remaining = foldl' (\n (_, _, used) -> n - used) capacity best
-                remaining `seq` go capacity remaining best [] 0 rest
+        values <- rowKeys ordering row
+        let bytes = keyBytes values
+            next = (values, row, bytes) : batch
+        case charge "sort keys" free bytes of
+            Left _ -> Right (NeedRuns capacity)
+            Right available
+                | count + 1 < k -> go capacity available kept next (count + 1) rest
+                | otherwise -> do
+                    let best = merge kept next
+                        remaining = foldl' (\n (_, _, used) -> n - used) capacity best
+                    remaining `seq` go capacity remaining best [] 0 rest

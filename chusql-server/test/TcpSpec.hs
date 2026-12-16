@@ -185,7 +185,12 @@ tcpServerSpec = do
                 withConnection server $ \first -> do
                     _ <- tcpLogin first "admin" "s3cret"
                     _ <- tcpQuery first "use test"
-                    rejected <- tcpQuery first "select id from users order by id"
+                    sorted <- tcpQuery first "select id from users order by id desc"
+                    asInt (at "rowCount" sorted) `shouldBe` 5
+                    failed <- tcpQuery first "select id from users order by 1/(id-5)"
+                    asText (at "code" failed) `shouldBe` "query_error"
+                    asText (at "message" failed) `shouldBe` "division by zero"
+                    rejected <- tcpQuery first "select id, id+1, id+2 from users order by id"
                     asText (at "code" rejected) `shouldBe` "query_memory_limit"
                     withConnection server $ \other -> do
                         _ <- tcpLogin other "admin" "s3cret"

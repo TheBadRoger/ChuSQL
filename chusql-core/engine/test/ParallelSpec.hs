@@ -7,7 +7,7 @@ import ChuSQL.Core.Engine.Error (errorCode)
 import ChuSQL.Core.Engine.Parallel (poolRun, workerPool)
 import ChuSQL.Core.Engine.Storage (IndexResult (..), MonadStorage (..))
 import ChuSQL.Core.Engine.Storage.IPC (runIPCStorage)
-import ChuSQL.Core.Engine.Storage.Memory (MemoryStorage (..))
+import ChuSQL.Core.Engine.Storage.Memory (MemoryStorage (..), runSnapshotQuery)
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Model
 import Control.Concurrent (forkIO, threadDelay)
@@ -43,6 +43,29 @@ spec = do
             limited 650 (Limit 1 tied) `shouldBe` fmap (take 1) (evalRelOp testDB tied)
             limited 650 (Limit 1 failing) `shouldBe` Left "division by zero"
             limited 650 (Limit 0 failing) `shouldBe` Left "division by zero"
+
+        it "merges uneven runs stably and validates late keys before returning a prefix" $ do
+            let rows = [[("id", VInt i), ("age", if even i then VNull else VInt (i `mod` 5))] | i <- [1 .. 101]]
+                db = [("users", users{tableRows = rows})]
+                input = Scan Nothing "users" (Just ["id", "age"])
+                tied = BoundSort [(ColumnSlot 1 "age", Desc), (LitInt 1, Asc)] input
+                failing = BoundSort [(Div (LitInt 1) (Sub (Col "id") (LitInt 101)), Asc)] input
+                -- | 两个整型列约占 19 KiB，余量只够小段
+                run plan = runSnapshotQuery (evalRelOpWithBudgetM 22500 db plan) db
+            run tied `shouldReturn` evalRelOp db tied
+            run (Limit 25 tied) `shouldReturn` fmap (take 25) (evalRelOp db tied)
+            run (Limit 25 failing) `shouldReturn` Left "division by zero"
+            run (Sort [("age", Asc), ("id", Desc)] input) `shouldReturn` evalRelOp db (Sort [("age", Asc), ("id", Desc)] input)
+
+        it "counts groups and cached CTE rows without retaining a second row list" $ do
+            let rows = [[("id", VInt (i `mod` 3))] | i <- [1 .. 90]]
+                db = [("users", users{tableRows = rows})]
+                -- | 可容纳输入和组头，但放不下第二份输入
+                run bytes plan = runSnapshotQuery (evalRelOpWithBudgetM bytes db plan) db
+                grouped = Aggregate ["id"] [("n", CountAll)] source
+                cached = Aggregate [] [("n", CountAll)] (Derived Materialized (Just "c") source)
+            run 11000 grouped `shouldReturn` Right [[("id", VInt i), ("n", VInt 30)] | i <- [1, 2, 0]]
+            run 14500 cached `shouldReturn` Right [[("n", VInt 90)]]
 
         it "charges grouped keys while folding scalar aggregates in input order" $ do
             let aggregates = [("n", CountAll), ("total", SumOf (Col "id")), ("mean", AvgOf (Col "id"))]

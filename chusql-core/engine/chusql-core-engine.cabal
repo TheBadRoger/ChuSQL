@@ -13,6 +13,7 @@ library
     other-modules:    ChuSQL.Core.Engine.Algebra.Columns
                       ChuSQL.Core.Engine.ForeignKey
                       ChuSQL.Core.Engine.Algebra.Budget
+                      ChuSQL.Core.Engine.Algebra.ExternalSort
     exposed-modules:  ChuSQL.Core.Engine.Domain
                       ChuSQL.Core.Engine.Algebra.Cost
                       ChuSQL.Core.Engine.Algebra.Eval
@@ -43,6 +44,7 @@ library
     build-depends:    base >= 4.14 && < 5
                     , aeson
                     , bytestring
+                    , directory
                     , hashable
                     , chusql-core-model
                     , megaparsec
