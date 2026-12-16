@@ -37,7 +37,7 @@ import ChuSQL.Core.Engine.Runtime.Dependencies (domainDependencies, queryTables,
 import qualified ChuSQL.Core.Engine.Runtime.Query as Bound
 import ChuSQL.Core.Engine.Storage.IPC (TableInfo (..))
 import ChuSQL.Core.Engine.Storage.Memory (runSnapshotQuery)
-import ChuSQL.Core.Engine.Syntax.AST (Statement (..))
+import ChuSQL.Core.Engine.Syntax.AST (Statement (..), readsOnly)
 import ChuSQL.Core.Engine.Syntax.Parser (parseStatement)
 import ChuSQL.Core.Model (Column (..), Database, Row, Table (..), TableIdentity (..), Value (..), lastTablePart)
 import ChuSQL.Core.Protocol (
@@ -56,7 +56,7 @@ import ChuSQL.Server.Backend (Backend (..), StatementResult (..), applyTransacti
 import ChuSQL.Server.Policy (configurePasswordPolicy)
 import ChuSQL.Server.Privileges (Grant (..), PrivilegeCommand (..), PrivilegeError (..), Privileges, RoleView, affectedAccounts, affectedObject, authorize, authorizeConnect, claimObject, filterTables, listRoleViews, listSelfGrants, newPrivileges, prepareObject, privilegeCommand, reconcileObjects, runPrivilegeCommand)
 import ChuSQL.Server.Security (commitSecurity, databaseSecurity, readSecurity, writeSecurity)
-import Control.Exception (IOException, mask, onException, try)
+import Control.Exception (AsyncException (UserInterrupt), IOException, allowInterrupt, catchJust, evaluate, mask, onException, try)
 import Control.Monad (unless)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
@@ -315,6 +315,7 @@ runStatementAdmitted admit session sql = do
             _ -> T.unpack current
     -- 只有数据写语句需要独占目标库。
     writing Insert{} = True
+    writing stmt@With{} = not (readsOnly stmt)
     writing Update{} = True
     writing Delete{} = True
     writing _ = False
@@ -415,9 +416,13 @@ runStatementUnlocked session sql parsed = case parsed of
                     case allowed of
                         Left err -> pure (Left err)
                         Right ()
+                            | Just previous <- transaction, With{} <- statement ->
+                                catchJust userCancel (runInTransaction session statement) (restoreStatement session previous)
                             | isJust transaction && transactionData statement -> runInTransaction session statement
+                            | With{} <- statement, readsOnly statement, null (queryTables statement) -> runMemoryQuery session statement
+                            | With{} <- statement -> runAutocommit session statement
                             | beConcurrentTransactions (ssBackend session) && transactionData statement -> runAutocommit session statement
-                            | queryStatement statement -> runMemoryQuery session statement
+                            | readsOnly statement -> runMemoryQuery session statement
                             | otherwise -> runObjectStatement session statement sql
     Left _ -> runPlain session sql
 
@@ -444,6 +449,7 @@ transactionDdl statement = case statement of
 -- | 事务里只有数据语句走快照
 transactionData :: Statement -> Bool
 transactionData statement = case statement of
+    With{} -> True
     SelectDistinct q -> transactionData q
     Select{} -> True
     Insert{} -> True
@@ -710,7 +716,7 @@ runInTransaction session statement = do
                     case executed of
                         Left err -> pure (Left (engineErrorCode err))
                         Right (staged, result) -> do
-                            let retained = if queryStatement statement then txStaged ready else staged
+                            let retained = if readsOnly statement then txStaged ready else staged
                                 next = ready{txStaged = retained, txStatements = statement : txStatements ready}
                             locked <- stageMvcc session next
                             case locked of
@@ -736,7 +742,13 @@ runMemoryQuery session statement = do
 runStaged :: Session -> String -> Database -> Statement -> IO (Either String (Database, StatementResult))
 runStaged session current db statement = case scopeDdl current statement of
     Left err -> pure (Left err)
-    Right scoped | queryStatement scoped -> do
+    Right (With defs body) -> do
+        let run = evaluate (Engine.runWith (ssQueryMemory session) db defs body) <* allowInterrupt
+        result <- catchJust userCancel run (pure . Left)
+        pure $ do
+            (staged, names, rows) <- result
+            Right (staged, StatementResult names rows)
+    Right scoped | readsOnly scoped -> do
         bound <- cachedQuery session db scoped
         case bound of
             Left err -> pure (Left err)
@@ -748,12 +760,6 @@ runStaged session current db statement = case scopeDdl current statement of
     Right scoped -> pure $ do
         (staged, rows) <- Engine.runStatement db scoped
         Right (staged, StatementResult (case rows of [] -> columnsFromStatement db statement; row : _ -> map fst row) rows)
-
--- 只读查询可复用绑定，权限仍逐语句复核。
-queryStatement :: Statement -> Bool
-queryStatement Select{} = True
-queryStatement SelectDistinct{} = True
-queryStatement _ = False
 
 -- 缓存一个无行数据的计划，以结构签名控制失效。
 cachedQuery :: Session -> Database -> Statement -> IO (Either String Bound.BoundQuery)
@@ -776,7 +782,7 @@ loadTransaction session statement transaction = case txToken transaction of
         current <- readIORef (ssCurrent session)
         let base = txBase transaction
             sources = map lastTablePart (queryTables statement)
-            related = if queryStatement statement then sources else Engine.relatedTables base sources
+            related = if readsOnly statement then sources else Engine.relatedTables base sources
             wanted = related ++ domainDependencies base related
             partial = txPartial transaction
             write = case statement of
@@ -784,7 +790,8 @@ loadTransaction session statement transaction = case txToken transaction of
                 Delete{} -> Engine.writeSlice base statement
                 _ -> Nothing
         requirements <- case scopeDdl (T.unpack current) statement of
-            Right scoped | queryStatement scoped -> do
+            Right With{} -> pure (Right ([(name, Nothing) | name <- wanted], Nothing))
+            Right scoped | readsOnly scoped -> do
                 plan <- cachedQuery session base scoped
                 pure $ do
                     bound <- plan
@@ -820,7 +827,10 @@ loadTransaction session statement transaction = case txToken transaction of
                     then pure (Right (transaction, txStaged transaction))
                     else do
                         backend <- currentBackend session
-                        let budget = if queryStatement statement then Just (ssQueryMemory session) else Nothing
+                        let budget = case statement of
+                                With{} -> Just (ssQueryMemory session)
+                                _ | readsOnly statement -> Just (ssQueryMemory session)
+                                _ -> Nothing
                             -- | 按同一令牌读取父键或级联子行
                             fetch table columns spec = beReadTransaction backend Nothing token [(table, columns)] (Just spec)
                             deleting = case statement of
@@ -884,10 +894,27 @@ restorePartial transaction tables entry@(name, saved) = case lookup name tables 
         | otherwise = (row :) <$> overlay (old : rest) changes rows
     overlay _ _ _ = mismatch
 
+-- | 只将用户中断转为语句错误，保留线程退出
+userCancel :: AsyncException -> Maybe String
+userCancel UserInterrupt = Just "query_cancelled: WITH interrupted"
+userCancel _ = Nothing
+
+-- | 暂存时取消，恢复显式事务原有的写集
+restoreStatement :: Session -> Transaction -> String -> IO (Either SessionError QueryResult)
+restoreStatement session previous err = do
+    restored <- stageMvcc session previous
+    case restored of
+        Left failure -> do
+            rolled <- rollbackTransaction session
+            pure (rolled >> Left failure)
+        Right () -> do
+            writeIORef (ssTransaction session) (Just previous)
+            pure (Left (engineErrorCode err))
+
 -- 自动提交语句同样拥有快照和原子提交边界。
 runAutocommit :: Session -> Statement -> IO (Either SessionError QueryResult)
 runAutocommit session statement = mask $ \restore -> do
-    let sources = if queryStatement statement then Just (map lastTablePart (queryTables statement)) else Nothing
+    let sources = if readsOnly statement then Just (map lastTablePart (queryTables statement)) else Nothing
     begun <- beginTransaction session False sources
     case begun of
         Left err -> pure (Left err)
@@ -895,7 +922,10 @@ runAutocommit session statement = mask $ \restore -> do
   where
     -- | 执行或提交失败时归还快照
     execute = do
-        executed <- runInTransaction session statement
+        let run = runInTransaction session statement
+        executed <- case statement of
+            With{} -> catchJust userCancel run (pure . Left . engineErrorCode)
+            _ -> run
         case executed of
             Left err -> abort err
             Right rows -> do

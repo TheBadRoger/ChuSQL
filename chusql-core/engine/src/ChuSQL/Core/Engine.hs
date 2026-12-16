@@ -1,11 +1,12 @@
-module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writeSlice, foreignSlice, readReferenceSlice, executeWriteM, validateTableRows, relatedTables, checkReferences) where
+module ChuSQL.Core.Engine (runStatement, runStatementM, runWith, rowsOf, BoundWrite, bindWrite, writeSlice, foreignSlice, readReferenceSlice, executeWriteM, validateTableRows, relatedTables, checkReferences) where
 
 import ChuSQL.Core.Engine.Algebra.Eval (evalCondForRowM, evalExprM)
 import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, evalCondForRow, evalExpr, hasSubquery)
 import ChuSQL.Core.Engine.Domain
 import ChuSQL.Core.Engine.ForeignKey (checkReferences, readReferenceSlice, relatedTables)
 import ChuSQL.Core.Engine.Runtime.Dependencies (domainDependencies, queryTables, typeDependencies, validateDependencies)
-import ChuSQL.Core.Engine.Runtime.Query (bindQuery, executeQueryM, snapshotRange)
+import ChuSQL.Core.Engine.Runtime.Query (BoundQuery, bindQuery, defaultQueryMemoryBytes, executeQueryM, executeQueryWithBudgetM, snapshotRange)
+import ChuSQL.Core.Engine.Runtime.With (executeWith)
 import ChuSQL.Core.Engine.Runtime.Relation (bindWriteColumns, columnLayout, orderRow, resolveColumnSlot)
 import ChuSQL.Core.Engine.Semantic (prepare, prepareCheckExpression)
 import ChuSQL.Core.Engine.Storage (MonadStorage (..))
@@ -38,6 +39,9 @@ runStatementM (CreateDatabase name) = fmap (fmap (const [])) (createDatabase nam
 runStatementM (DropDatabase name) = fmap (fmap (const [])) (dropDatabase name)
 runStatementM (UseDatabase name) = fmap (fmap (const [])) (useDatabase name)
 runStatementM ShowDatabases = fmap (fmap (map (\name -> [("database", VStr name)]))) listDatabases
+runStatementM stmt@(With defs body) = withStatementView (readsOnly stmt) $ \db -> do
+    (updated, _, rows) <- runWith defaultQueryMemoryBytes db defs body
+    pure (updated, rows)
 runStatementM q = do
     result <- schema
     case result of
@@ -52,12 +56,31 @@ runStatementM q = do
                 Left err -> pure (Left err)
                 Right bound -> executeWriteM bound
 
+-- | 在一个语句级工作区内执行所有子句
+runWith :: Int -> Database -> [Cte] -> Statement -> Either String (Database, [String], [Row])
+runWith = executeWith runChange
+
+-- | 复用写入绑定和外键检查，保留受影响的行
+runChange :: Int -> Database -> Statement -> Either String (Database, [Row])
+runChange budget db stmt = do
+    case stmt of
+        Insert{} -> pure ()
+        InsertQuery{} -> pure ()
+        Update{} -> pure ()
+        Delete{} -> pure ()
+        _ -> Left "WITH: expected a data change"
+    bound <- bindWrite db stmt
+    (result, updated) <- runMemoryStorage (executeAffectedM budget bound) db
+    affected <- result
+    pure (updated, affected)
+
 -- | 保存已有表写入的 schema、依赖及执行动作
 data BoundWrite = BoundWrite Database Database WriteAction
 
 -- | 区分已绑定的数据修改与结构变更
 data WriteAction
     = InsertAction String InsertPlan [[Expr]]
+    | InsertFrom String InsertPlan BoundQuery
     | UpdateAction String UpdatePlan
     | DeleteAction String [String] (Maybe Expr)
     | StructureAction Statement
@@ -73,6 +96,7 @@ bindWrite :: Database -> Statement -> Either String BoundWrite
 bindWrite db statement = case statement of
     Select{} -> unsupported
     SelectDistinct{} -> unsupported
+    With{} -> unsupported
     _
         | null (queryTables statement) -> unsupported
         | otherwise -> do
@@ -168,30 +192,25 @@ actionSlice catalog action = do
 
 -- | 复查结构后执行可复用的绑定写计划
 executeWriteM :: (MonadStorage m) => BoundWrite -> m (Either String [Row])
-executeWriteM (BoundWrite catalog dependencies action) = do
+executeWriteM bound = fmap (fmap (const [])) (executeAffectedM defaultQueryMemoryBytes bound)
+
+-- | 返回插入和更新后的行或删除前的行
+executeAffectedM :: (MonadStorage m) => Int -> BoundWrite -> m (Either String [Row])
+executeAffectedM budget (BoundWrite catalog dependencies action) = do
     current <- schema
     case current >>= validateDependencies dependencies of
         Left err -> pure (Left err)
-        Right () -> withWriteSchemaGuard dependencies (executeWriteActionM catalog action)
+        Right () -> withWriteSchemaGuard dependencies (executeWriteActionM budget catalog action)
 
 -- | 在绑定阶段固定目标槽位与行约束
 bindWriteAction :: Database -> Statement -> Either String WriteAction
 bindWriteAction catalog statement = case statement of
     Insert target columns rows -> do
-        declared <- lookupTable catalog target
-        columnsEffective <- effectiveColumns catalog (tableCols declared)
-        let table = declared{tableCols = columnsEffective}
-        targets <- bindInsertTargets (tableCols table) columns
-        checks <- checkPlan catalog table
-        constraints <- constraintPlan (tableCols table)
-        let plan =
-                InsertPlan
-                    targets
-                    (length columns)
-                    (autoColumn table)
-                    checks
-                    constraints
+        plan <- bindInsertPlan catalog target columns
         Right (InsertAction target plan rows)
+    InsertQuery target columns source -> do
+        plan <- bindInsertPlan catalog target columns
+        InsertFrom target plan <$> bindQuery catalog source
     Update target assignments condition -> do
         declared <- lookupTable catalog target
         columnsEffective <- effectiveColumns catalog (tableCols declared)
@@ -206,27 +225,52 @@ bindWriteAction catalog statement = case statement of
         Right (DeleteAction target (map fst (tableCols table)) condition)
     _ -> Right (StructureAction statement)
 
--- | 直接执行已绑定的数据修改或结构动作
-executeWriteActionM :: (MonadStorage m) => Database -> WriteAction -> m (Either String [Row])
-executeWriteActionM _ (InsertAction target plan rows) = do
+-- | 共享两种插入方式的列布局和行约束
+bindInsertPlan :: Database -> String -> [String] -> Either String InsertPlan
+bindInsertPlan catalog target columns = do
+    declared <- lookupTable catalog target
+    effective <- effectiveColumns catalog (tableCols declared)
+    let table = declared{tableCols = effective}
+    targets <- bindInsertTargets effective columns
+    checks <- checkPlan catalog table
+    constraints <- constraintPlan effective
+    pure (InsertPlan targets (length columns) (autoColumn table) checks constraints)
+
+-- | 读取已有行后整批构造并插入
+executeInsertM :: (MonadStorage m) => String -> InsertPlan -> ([Row] -> Either String [Row]) -> m (Either String [Row])
+executeInsertM target plan build = do
     current <- existingRows target plan
-    case current >>= \current' -> buildRows plan current' rows of
+    case current >>= build of
         Left err -> pure (Left err)
         Right built -> do
             result <- insertMany target built
-            pure (result >> Right [])
-executeWriteActionM catalog (UpdateAction target (UpdatePlan columns assignments condition checks constraints)) = do
+            pure (built <$ result)
+
+-- | 直接执行已绑定的数据修改或结构动作
+executeWriteActionM :: (MonadStorage m) => Int -> Database -> WriteAction -> m (Either String [Row])
+executeWriteActionM _ _ (InsertAction target plan rows) =
+    executeInsertM target plan (\current -> buildRows plan current rows)
+executeWriteActionM budget _ (InsertFrom target plan source) = do
+    result <- executeQueryWithBudgetM budget source
+    case result of
+        Left err -> pure (Left err)
+        Right rows -> executeInsertM target plan (\current -> buildValues plan current (map (map snd) rows))
+executeWriteActionM _ catalog (UpdateAction target (UpdatePlan columns assignments condition checks constraints)) = do
     current <- scan target
     case current >>= mapM (orderRow columns) . restoreNumbers catalog target of
         Left err -> pure (Left err)
         Right rows -> do
             updated <- mapM (updateRowM catalog checks condition assignments) rows
-            case sequence updated >>= \newRows -> enforceConstraints constraints [] newRows >> Right newRows of
+            case sequence updated of
                 Left err -> pure (Left err)
-                Right newRows -> do
-                    result <- replaceAll target newRows
-                    pure (result >> Right [])
-executeWriteActionM catalog (DeleteAction target columns condition) = do
+                Right changes -> do
+                    let newRows = map snd changes
+                    case enforceConstraints constraints [] newRows of
+                        Left err -> pure (Left err)
+                        Right () -> do
+                            result <- replaceAll target newRows
+                            pure ([row | (True, row) <- changes] <$ result)
+executeWriteActionM _ catalog (DeleteAction target columns condition) = do
     current <- scan target
     case current >>= mapM (orderRow columns) . restoreNumbers catalog target of
         Left err -> pure (Left err)
@@ -234,19 +278,18 @@ executeWriteActionM catalog (DeleteAction target columns condition) = do
             split <- splitByConditionM catalog condition rows
             case split of
                 Left err -> pure (Left err)
-                Right (doomed, kept) -> case mapM rowId doomed of
-                    Right ids -> do
-                        result <- deleteKeys target ids
-                        pure (result >> Right [])
-                    Left _ -> do
-                        result <- replaceAll target kept
-                        pure (result >> Right [])
+                Right (doomed, kept) -> do
+                    result <- case lookup target catalog >>= lookup "id" . tableCols of
+                        Just col | columnPrimaryKey col || columnUnique col, Just ids <- mapM rowId doomed ->
+                            deleteKeys target ids
+                        _ -> replaceAll target kept
+                    pure (doomed <$ result)
   where
-    -- \| 取整数主键，否则使用原有整表删除路径
+    -- | 只用唯一整数键删除，避免误删同名键
     rowId row = case lookup "id" row of
-        Just (VInt key) -> Right key
-        _ -> Left "row has no integer id"
-executeWriteActionM catalog (StructureAction statement) = runStatementUncheckedM catalog statement
+        Just (VInt key) -> Just key
+        _ -> Nothing
+executeWriteActionM _ catalog (StructureAction statement) = runStatementUncheckedM catalog statement
 
 -- | 绑定并执行查询语句
 runQueryM :: (MonadStorage m) => Database -> Statement -> m (Either String [Row])
@@ -258,6 +301,8 @@ runQueryM db q = case bindQuery db q of
 runStatementUncheckedM :: (MonadStorage m) => Database -> Statement -> m (Either String [Row])
 runStatementUncheckedM db q@SelectDistinct{} = runQueryM db q
 runStatementUncheckedM db q@Select{} = runQueryM db q
+runStatementUncheckedM _ With{} = pure (Left "WITH requires a statement view")
+runStatementUncheckedM _ InsertQuery{} = pure (Left "INSERT SELECT requires a bound write plan")
 runStatementUncheckedM _ Insert{} = pure (Left "INSERT requires a bound write plan")
 runStatementUncheckedM _ Update{} = pure (Left "UPDATE requires a bound write plan")
 runStatementUncheckedM _ Delete{} = pure (Left "DELETE requires a bound write plan")
@@ -353,8 +398,13 @@ existingRows tbl (InsertPlan _ _ auto _ (ConstraintPlan _ _ unique))
 
 -- | 插一行：补齐缺列、给自增值、收类型、查约束
 buildRows :: InsertPlan -> [Row] -> [[Expr]] -> Either String [Row]
-buildRows (InsertPlan layout width auto checks constraints) current rows = do
+buildRows plan current rows = do
     values <- mapM (mapM (`evalExpr` [])) rows
+    buildValues plan current values
+
+-- | 统一处理 VALUES 和查询结果的赋值与约束
+buildValues :: InsertPlan -> [Row] -> [[Value]] -> Either String [Row]
+buildValues (InsertPlan layout width auto checks constraints) current values =
     if any (\vals -> length vals /= width) values
         then Left "column count does not match value count"
         else go (autoStart auto current) values []
@@ -524,17 +574,17 @@ enforceUnique targets rows = mapM_ check targets
         | otherwise = go name (HS.insert (canonicalValue v) seen) rest
 
 -- | UPDATE 的一行（条件与赋值都可能带子查询）
-updateRowM :: (MonadStorage m) => Database -> CheckPlan -> Maybe Expr -> [BoundAssignment] -> Row -> m (Either String Row)
+updateRowM :: (MonadStorage m) => Database -> CheckPlan -> Maybe Expr -> [BoundAssignment] -> Row -> m (Either String (Bool, Row))
 updateRowM db plan cond asgns row = do
     keep <- case cond of
         Nothing -> pure (Right True)
         Just e -> evalCondForRowM db e row
     case keep of
         Left err -> pure (Left err)
-        Right False -> pure (Right row)
+        Right False -> pure (Right (False, row))
         Right True -> do
             row' <- applyUpdatesM db asgns row
-            pure (row' >>= \r -> runChecks plan r >> Right r)
+            pure (row' >>= \r -> runChecks plan r >> Right (True, r))
 
 -- | 保存赋值目标槽位、列定义和右侧表达式
 data BoundAssignment = BoundAssignment Int String Column Expr

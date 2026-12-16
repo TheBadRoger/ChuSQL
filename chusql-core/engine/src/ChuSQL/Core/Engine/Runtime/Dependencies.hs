@@ -23,6 +23,9 @@ queryTables statement =
     nub
         ( case statement of
             SelectDistinct child -> queryTables child
+            With defs body ->
+                concatMap (filter (`notElem` map cteTable defs) . queryTables) (concatMap cteParts defs ++ [body])
+            InsertQuery target _ source -> target : queryTables source
             Select items source condition _ having ordering _ ->
                 sourceTables source
                     ++ concatMap (expressionTables . snd) items

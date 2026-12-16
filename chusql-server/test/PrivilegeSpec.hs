@@ -601,6 +601,14 @@ objectPrivilegeSpec = describe "stable object privileges" $ do
         runPrivilegeCommand service root "" (GrantRoleCommand "connector" ["alice"]) `shouldReturn` Right ()
         authorizeConnect service (Ordinary testAccount) "test" `shouldReturn` Right ()
         runPrivilegeCommand service root "" (GrantPrivilegesCommand ["connect"] "database:test" "public" False) `shouldReturn` Right ()
+    it "checks writes and returned columns even for an unused CTE" $ withObjectPrivileges $ \_ service root -> do
+        let sql = "WITH d AS (DELETE FROM users RETURNING id) SELECT 1"
+            check = authorizeSql service (Ordinary testAccount)
+        check sql `shouldReturn` Left (PrivilegeError "forbidden" "permission denied: DELETE ON users")
+        runPrivilegeCommand service root testDatabase (GrantPrivilegesCommand ["delete"] "users" "alice" False) `shouldReturn` Right ()
+        check sql `shouldReturn` Left (PrivilegeError "forbidden" "permission denied: SELECT ON users")
+        runPrivilegeCommand service root testDatabase (GrantPrivilegesCommand ["select"] "users" "alice" False) `shouldReturn` Right ()
+        check "WITH d AS (DELETE FROM users RETURNING id) SELECT id FROM d" `shouldReturn` Right ()
     it "grants CREATE without granting existing table access" $ withObjectPrivileges $ \_ service root -> do
         runPrivilegeCommand service root "" (GrantPrivilegesCommand ["create"] "database:test" "alice" False) `shouldReturn` Right ()
         authorizeSql service (Ordinary testAccount) "CREATE TABLE owned (id INT)" `shouldReturn` Right ()

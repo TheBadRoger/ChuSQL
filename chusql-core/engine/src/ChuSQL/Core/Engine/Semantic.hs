@@ -1,6 +1,6 @@
 {-# LANGUAGE TupleSections #-}
 
-module ChuSQL.Core.Engine.Semantic (check, prepare, prepareRowExpression, prepareCheckExpression, prepareDomainCheckExpression, querySchema) where
+module ChuSQL.Core.Engine.Semantic (check, prepare, prepareRowExpression, prepareCheckExpression, prepareDomainCheckExpression, querySchema, workTable, checkRecursiveStep) where
 
 import ChuSQL.Core.Engine.Algebra.Columns (columnLayout, resolveColumnIdentity, resolveColumnSlot)
 import ChuSQL.Core.Engine.Algebra.Expr (bareColumns, colsInExpr, hasAggregate, hasSubquery)
@@ -12,7 +12,7 @@ import ChuSQL.Core.Engine.Runtime.Types
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Engine.Syntax.Parser (parseExpression)
 import ChuSQL.Core.Model
-import Control.Monad (void)
+import Control.Monad (foldM, unless, void, when)
 import Data.Char (isAlphaNum, isAscii, toLower)
 import Data.Scientific (base10Exponent)
 import Data.List (intercalate, isInfixOf, isPrefixOf, isSuffixOf, nub)
@@ -501,9 +501,63 @@ resolveDomainTypes db statement = case statement of
 checkResolved :: Database -> Statement -> Either String ()
 checkResolved db = checkResolvedWith db []
 
+-- | 仅依据输出结构建立工作表，空结果也检查
+workTable :: Cte -> [(String, ColumnType)] -> Either String Table
+workTable def columns = do
+    let names = if null (cteNames def) then map (lastTablePart . fst) columns else cteNames def
+    when (length names /= length columns) (Left "WITH: column count mismatch")
+    when (length (nub names) /= length names) (Left "WITH: duplicate output column")
+    case def of
+        Recursive{keepDuplicates = False} -> mapM_ (requireHashing "UNION" . inferredColumnType . snd) columns
+        _ -> pure ()
+    pure (Table (cteTable def) (zip names (map (plainColumn . snd) columns)) [] Nothing Nothing Nothing)
+
+-- | 递归项必须能赋值给初始项的各列
+checkRecursiveStep :: Table -> [(String, ColumnType)] -> Either String ()
+checkRecursiveStep table output =
+    unless (length types == length output && and (zipWith assignable types (map snd output)))
+        (Left "WITH RECURSIVE: column count or type mismatch")
+  where
+    types = map (columnType . snd) (tableCols table)
+
+-- | 按声明顺序检查工作表，不执行读写
+checkDefinition :: Database -> Cte -> Either String Database
+checkDefinition db def = do
+    output <- case def of
+        Returning _ _ write result -> prepare db write >> columns db result
+        Recursive _ _ _ seed _ -> columns db seed
+    table <- workTable def output
+    let view = (cteTable def, table) : db
+    case def of
+        Recursive{stepQuery = step} -> columns view step >>= checkRecursiveStep table
+        Returning{} -> pure ()
+    pure view
+  where
+    -- | 解析列引用后推导输出类型
+    columns view stmt = map (fmap columnType) <$> (prepare view stmt >>= querySchema view)
+
+-- | 检查插入目标存在且不重复
+checkInsertColumns :: Table -> [String] -> Either String ()
+checkInsertColumns t cols = do
+    checkColumns "INSERT" (Scope (tableCols t) []) cols
+    case [name | name <- cols, length (filter (== name) cols) > 1] of
+        name : _ -> Left ("INSERT: duplicate target column: " ++ name)
+        [] -> Right ()
+
 -- | 检查已解析的语句；outer 是相关子查询能看见的外层列
 checkResolvedWith :: Database -> EnclosingScopes -> Statement -> Either String ()
 checkResolvedWith db outer q = case q of
+    With defs body -> do
+        view <- foldM checkDefinition db defs
+        void (prepare view body)
+    InsertQuery tbl cols source -> do
+        t <- lookupTable db tbl
+        checkInsertColumns t cols
+        output <- prepare db source >>= querySchema db
+        targets <- mapM (requireColumn "INSERT" t) cols
+        unless (length cols == length output && and (zipWith assignable (map columnType targets) (map (columnType . snd) output)))
+            (Left "INSERT SELECT: column count or type mismatch")
+        checkInsertTargets t cols
     SelectDistinct inner -> void (inferSubqueryOutput db (Scope [] outer) (Subquery (SelectDistinct inner) []))
     Select items fromC mWhere groupBy having orderBy _ -> do
         env <- checkFrom db outer fromC
@@ -517,10 +571,7 @@ checkResolvedWith db outer q = case q of
         mapM_ (checkBool db "WHERE" full) mWhere
     Insert tbl cols rows -> do
         t <- lookupTable db tbl
-        checkColumns "INSERT" (Scope (tableCols t) []) cols
-        case [name | name <- cols, length (filter (== name) cols) > 1] of
-            name : _ -> Left ("INSERT: duplicate target column: " ++ name)
-            [] -> Right ()
+        checkInsertColumns t cols
         if null rows
             then Left "INSERT: no values"
             else mapM_ (mapM_ (checkValue db t) . zip cols) rows
@@ -1025,11 +1076,14 @@ resolveStatement db q = case q of
         (key, t) <- resolveTable db tbl
         w <- mapM (resolveExpr db (tableCols t) [] (nameIn (tableCols t) "WHERE")) mWhere
         pure (Delete key w)
+    InsertQuery tbl cols source -> do
+        (key, t) <- resolveTable db tbl
+        pure (InsertQuery key (if null cols then map fst (tableCols t) else cols) source)
     Insert tbl cols rows -> do
         (key, t) <- resolveTable db tbl
         let env = tableCols t
         rows' <- mapM (mapM (resolveExpr db env [] (nameIn env "INSERT"))) rows
-        pure (Insert key cols rows')
+        pure (Insert key (if null cols then map fst env else cols) rows')
     other -> Right other
 
 -- | 查一列的物理名

@@ -14,6 +14,7 @@ library
                       ChuSQL.Core.Engine.ForeignKey
                       ChuSQL.Core.Engine.Algebra.Budget
                       ChuSQL.Core.Engine.Algebra.ExternalSort
+                      ChuSQL.Core.Engine.Runtime.With
     exposed-modules:  ChuSQL.Core.Engine.Domain
                       ChuSQL.Core.Engine.Algebra.Cost
                       ChuSQL.Core.Engine.Algebra.Eval

@@ -414,6 +414,9 @@ statementTables :: Statement -> [Text]
 statementTables stmt =
     nub
         ( case stmt of
+            With defs body ->
+                concatMap (filter (`notElem` map (T.pack . cteTable) defs) . statementTables) (concatMap cteParts defs ++ [body])
+            InsertQuery target _ source -> T.pack target : statementTables source
             SelectDistinct q -> statementTables q
             Select{} ->
                 tableRefsOf (selectFrom stmt)

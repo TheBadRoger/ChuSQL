@@ -23,16 +23,50 @@ LIMIT 10;
 
 ORDER BY 可用输出别名、从 1 开始的列序号或表达式。NULL 升序在前、降序在后；同键保持原行序。DISTINCT 按完整输出去重，排序项须来自输出。
 
-派生表须带别名。WITH 定义非递归的公共表表达式（CTE），按定义顺序引用：
+派生表须带别名。比较遇到 NULL 时结果为 NULL，WHERE 仅保留 TRUE。空子查询的 ANY 为 FALSE、ALL 为 TRUE。使用 NOT IN 时注意右侧 NULL 会影响筛选结果。
+
+### 公共表表达式
+
+`WITH` 定义只在本条语句内可用的公共表表达式（CTE）。每个定义可以引用前面已定义的名称，主语句可以引用所有定义。
 
 ```sql
 WITH active AS (SELECT id, name FROM users WHERE age > 18)
 SELECT name FROM active ORDER BY name;
 ```
 
-同一条查询多次引用只读 CTE 时，执行计划相同的引用默认可以复用结果。写成 `WITH active AS MATERIALIZED (...)`，首次使用时会保存完整结果，供本条语句的后续引用读取，占用查询内存预算。写成 `WITH active AS NOT MATERIALIZED (...)`，各处引用分别执行，可以各自只读所需的列。
+多次引用普通查询 CTE 时，相同的执行计划默认可以复用结果。`AS MATERIALIZED (...)` 在首次使用时保存完整结果，占用查询内存预算。`AS NOT MATERIALIZED (...)` 让各处引用分别执行，各自读取所需的列。递归和写入型 CTE 只能在最外层定义，不接受这两种提示。
 
-比较遇到 NULL 时结果为 NULL，WHERE 仅保留 TRUE。空子查询的 ANY 为 FALSE、ALL 为 TRUE；使用 NOT IN 时注意右侧 NULL 会影响筛选结果。
+#### 递归查询
+
+下面的查询从节点 1 开始，沿 `edges(parent, child)` 找出所有可达节点，结果包含起点。
+
+```sql
+WITH RECURSIVE tree(n) AS (
+    SELECT 1
+    UNION
+    SELECT e.child FROM edges e JOIN tree t ON e.parent = t.n
+)
+SELECT n FROM tree ORDER BY n;
+```
+
+初始查询确定列数和类型。递归部分每轮只读取上一轮新增的行，没有新增行时结束。`UNION` 按整行去重，包含初始行。示例中即使存在环，同一节点也只输出一次。如果还输出深度，同一节点在不同深度会被视为不同的行。`UNION ALL` 保留重复行，遇到环时需要另设终止条件。
+
+每个递归定义最多展开 1,000 层，每条语句的所有递归定义合计最多保留 100,000 行，超限返回 `recursion_limit`。工作表和去重键占用查询内存预算，超限返回 `query_memory_limit`。
+
+#### 写入并引用结果
+
+假设 `nodes` 和 `archive` 都有整数列 `id`。下面的语句将符合条件的行移入归档表。归档时若违反唯一约束，原表中的行也会保留。
+
+```sql
+WITH moved AS (
+    DELETE FROM nodes WHERE id <= 2 RETURNING id
+)
+INSERT INTO archive (id) SELECT id FROM moved;
+```
+
+写入型 CTE 按声明顺序各执行一次，即使后面没有引用也会执行。后续子句能看到前面的修改，还可通过 CTE 名读取 `RETURNING` 的结果。`INSERT` 和 `UPDATE` 返回写入后的行，`DELETE` 返回删除前的行。返回项支持 `*` 和单行表达式，不支持聚合或子查询。调用者须有相应的写权限、目标表的 SELECT 权限和其他来源表的读权限。
+
+主语句可以是 `SELECT`、`INSERT`、`UPDATE` 或 `DELETE`。在 `WITH` 中，`INSERT` 可接 `VALUES` 或 `SELECT`，省略目标列时按表定义顺序写入。任一子句失败或提交前取消执行，整条语句的写入都会回滚。
 
 ### 写入
 

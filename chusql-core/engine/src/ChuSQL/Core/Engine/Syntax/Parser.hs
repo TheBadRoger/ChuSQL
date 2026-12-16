@@ -4,11 +4,13 @@
 
 module ChuSQL.Core.Engine.Syntax.Parser (parseStatement, parseExpression) where
 
+import ChuSQL.Core.Engine.Algebra.Expr (hasAggregate, hasSubquery)
 import ChuSQL.Core.Engine.Builtin (Builtin (..), builtinName, builtinNames, builtinNode, compareNode)
+import ChuSQL.Core.Engine.Runtime.Dependencies (queryTables)
 import ChuSQL.Core.Engine.Runtime.Types
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Model (Column (..), ColumnType (..), ScalarType (..), Value (..), parseColumnType, parseNumber, plainColumn, scalarTypes, validEnumLabels)
-import Control.Monad (foldM, void, when)
+import Control.Monad (foldM, unless, void, when)
 import Data.Either (partitionEithers)
 import Control.Monad.Combinators.Expr (Operator (..), makeExprParser)
 import Data.Char (isAlpha, isAlphaNum, isDigit, isHexDigit, isSpace, toLower, toUpper)
@@ -395,7 +397,8 @@ aliasName = try $ do
 tableRef :: Parser (Maybe String, String)
 tableRef = do
     tbl <- tableName
-    mAlias <- optional ((keyword "as" *> aliasName) <|> aliasName)
+    let unionClause = keyword "union" *> (keyword "all" <|> keyword "distinct" <|> keyword "select")
+    mAlias <- optional ((keyword "as" *> aliasName) <|> (notFollowedBy unionClause *> aliasName))
     return (mAlias, tbl)
 
 -- | 连接类型：内连接 / 左外连接
@@ -856,38 +859,82 @@ selectStatement = do
     mLimit <- optional limitClause
     pure $ (if distinct then SelectDistinct else id) (Select cols fromC mWhere groupBy having orderBy mLimit)
 
--- | 读 WITH：展开每个 CTE 再读主查询
+data Definition = Derived Materialization Statement | Work Cte
+
+-- | 按声明顺序展开普通查询，保留递归和写入
 withStatement :: Parser Statement
 withStatement = do
     keyword "with"
-    defs <- sepBy1 cteDef (symbol ",")
-    main <- selectStatement
+    recursive <- option False (True <$ try (keyword "recursive" <* notFollowedBy (keyword "as" <|> void (symbol "("))))
+    defs <- sepBy1 (cteDef recursive) (symbol ",")
+    main <- selectStatement <|> dataChange
     either fail return (expandWith defs main)
 
--- | 解析只读 CTE 的列名和物化方式
-cteDef :: Parser (String, [String], Materialization, Statement)
-cteDef = do
+-- | 解析工作表的初始项、递归项或返回投影
+cteDef :: Bool -> Parser (String, [String], Definition)
+cteDef recursive = do
     name <- identifier
     cols <- fromMaybe [] <$> optional (between (symbol "(") (symbol ")") (sepBy1 identifier (symbol ",")))
     keyword "as"
     mode <- option Automatic (Materialized <$ keyword "materialized" <|> Inline <$ (keyword "not" *> keyword "materialized"))
-    body <- between (symbol "(") (symbol ")") queryStatement
-    return (name, cols, mode, body)
+    let key = "$cte$" ++ cteKey name
+    body <- between (symbol "(") (symbol ")") $ do
+        stmt <- queryStatement <|> dataChange
+        case stmt of
+            _ | readsOnly stmt -> do
+                union <- optional (keyword "union" *> option False (True <$ keyword "all" <|> False <$ keyword "distinct"))
+                case union of
+                    Nothing -> pure (Derived mode stmt)
+                    Just keep -> do
+                        when (not recursive || mode /= Automatic) (fail "recursive UNION requires WITH RECURSIVE without a materialization hint")
+                        Work . Recursive key cols keep stmt <$> selectStatement
+            _ -> do
+                when (mode /= Automatic) (fail "materialization hints require a SELECT")
+                keyword "returning"
+                items <- selectList
+                when (any (\(_, e) -> hasAggregate e || hasSubquery e) items) (fail "RETURNING expects row expressions")
+                case queryTables stmt of
+                    target : _ -> pure (Work (Returning key cols stmt (Select items (FromTable Nothing target) Nothing [] Nothing [] Nothing)))
+                    [] -> fail "missing write target"
+    pure (name, cols, body)
 
--- | 查询：允许 WITH 开头
+-- | 嵌套查询只允许可展开的普通 WITH
 queryStatement :: Parser Statement
-queryStatement = withStatement <|> selectStatement
+queryStatement = selectStatement <|> do
+    stmt <- withStatement
+    case stmt of
+        With{} -> fail "recursive and writable WITH require a top-level statement"
+        _ -> pure stmt
 
 -- | 按顺序把每个 CTE 展开成派生表
-expandWith :: [(String, [String], Materialization, Statement)] -> Statement -> Either String Statement
-expandWith defs main = go [] defs
+expandWith :: [(String, [String], Definition)] -> Statement -> Either String Statement
+expandWith defs main = go [] [] defs
   where
-    -- \| 前面的 CTE 已进环境，接着展开本体
-    go env [] = expandStatement env main
-    go env ((name, cols, mode, body) : rest) = do
-        body' <- expandStatement env body
-        named <- renameColumns name cols body'
-        go (env ++ [(cteKey name, (mode, named))]) rest
+    -- | 递归名只在递归项和后续子句中可见
+    go env work [] = do
+        body <- expandStatement env main
+        pure (if null work && readsOnly body then body else With (reverse work) body)
+    go env work ((name, cols, definition) : rest) = case definition of
+        Derived mode body -> do
+            when (any ((== "$cte$" ++ key) . cteTable) work) (Left ("WITH: duplicate definition: " ++ name))
+            named <- expandStatement env body >>= renameColumns name cols
+            go (env ++ [(key, Right (mode, named))]) work rest
+        Work def -> do
+            when (any ((== key) . fst) env) (Left ("WITH: duplicate definition: " ++ name))
+            let next = (key, Left (cteTable def)) : env
+            resolved <- case def of
+                Recursive table names keep seed step -> do
+                    when (key `elem` map cteKey (queryTables seed)) (Left "WITH: recursive reference in anchor")
+                    first <- expandStatement env seed
+                    loop <- expandStatement next step
+                    unless (table `elem` queryTables loop) (Left "WITH: recursive term must reference itself")
+                    pure (Recursive table names keep first loop)
+                Returning table names write result -> do
+                    change <- expandStatement env write
+                    pure (Returning table names change result)
+            go next (resolved : work) rest
+      where
+        key = cteKey name
 
 -- | CTE 名不分大小写
 cteKey :: String -> String
@@ -919,11 +966,15 @@ checkCteArity name cols out
     | length cols == length out = Right ()
     | otherwise = Left ("WITH: column list of " ++ name ++ " does not match its query")
 
-type CteEnv = [(String, (Materialization, Statement))]
+type CteEnv = [(String, Either String (Materialization, Statement))]
 
 -- | 把语句里对 CTE 的引用换成派生表
 expandStatement :: CteEnv -> Statement -> Either String Statement
 expandStatement env stmt = case stmt of
+    InsertQuery target cols source -> InsertQuery target cols <$> expandStatement env source
+    Insert target cols rows -> Insert target cols <$> mapM (mapM (expandExpr env)) rows
+    Update target assignments condition -> Update target <$> mapM (traverse (expandExpr env)) assignments <*> traverse (expandExpr env) condition
+    Delete target condition -> Delete target <$> traverse (expandExpr env) condition
     SelectDistinct q -> SelectDistinct <$> expandStatement env q
     q@Select{selectFrom = fromC, selectItems = items, selectWhere = mWhere} -> do
         fromC' <- expandClause env fromC
@@ -942,7 +993,8 @@ expandStatement env stmt = case stmt of
 expandClause :: CteEnv -> FromClause -> Either String FromClause
 expandClause env fromC = case fromC of
     FromTable mAlias tbl
-        | Just (mode, body) <- lookup (cteKey tbl) env -> Right (FromSubquery mode (Just (fromMaybe tbl mAlias)) body)
+        | Just (Left key) <- lookup (cteKey tbl) env -> Right (FromTable (Just (fromMaybe tbl mAlias)) key)
+        | Just (Right (mode, body)) <- lookup (cteKey tbl) env -> Right (FromSubquery mode (Just (fromMaybe tbl mAlias)) body)
         | otherwise -> Right fromC
     FromSubquery mode mAlias stmt -> FromSubquery mode mAlias <$> expandStatement env stmt
     FromJoin kind left right cond ->
@@ -989,20 +1041,24 @@ expandExpr env e = case e of
     -- \| 继续看子查询里的语句
     goSub sq = (\stmt -> sq{subqueryStatement = stmt}) <$> expandStatement env (subqueryStatement sq)
 
+-- | WITH 内接受按查询结果插入
+dataChange :: Parser Statement
+dataChange = insertInto True <|> updateStatement <|> deleteStatement
+
 -- | 读 INSERT，可一次插多行
 insertStatement :: Parser Statement
-insertStatement = do
+insertStatement = insertInto False
+
+-- | 普通 INSERT 保留显式列名和 VALUES 语法
+insertInto :: Bool -> Parser Statement
+insertInto inWith = do
     keyword "INSERT"
     keyword "INTO"
     tbl <- tableName
-    cols <-
-        between
-            (symbol "(")
-            (symbol ")")
-            (sepBy1 identifier (symbol ","))
-    keyword "VALUES"
-    rows <- sepBy1 valueRow (symbol ",")
-    return (Insert tbl cols rows)
+    let columns = between (symbol "(") (symbol ")") (sepBy1 identifier (symbol ","))
+    cols <- if inWith then option [] columns else columns
+    let values = Insert tbl cols <$> (keyword "VALUES" *> sepBy1 valueRow (symbol ","))
+    if inWith then values <|> (InsertQuery tbl cols <$> selectStatement) else values
 
 -- | 一行值：一对括号里的若干字面量
 valueRow :: Parser [Expr]

@@ -11,7 +11,7 @@ import ChuSQL.Server.Privileges (PrivilegeCommand (..), authorizeConnect, newPri
 import ChuSQL.Server.Session (QueryResult (..), authenticateSessionCoded, newSession, newSessionWith, runStatementCoded)
 import Control.Concurrent (forkFinally, forkIO, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
-import Control.Exception (evaluate)
+import Control.Exception (AsyncException (UserInterrupt), evaluate, throwIO)
 import Control.Monad (forM_, void, when)
 import Data.Either (isLeft, lefts)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
@@ -48,6 +48,63 @@ trackTransfers transfers backend =
 -- | 同一进程里开两个库：会话之间不串数据，也不互相挡路
 ipcConcurrencySpec :: Spec
 ipcConcurrencySpec = describe "server backend on the real storage" $ do
+    it "walks a graph and stages writable WITH clauses as one atomic statement" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        settings <- tempSettingsPath "cte"
+        session <- newSession alpha "alpha" settings
+        let run = mustSql session
+            -- | 读取每次测试后的真实行集
+            ids table = qrRows <$> run ("SELECT id FROM " <> table <> " ORDER BY id")
+        _ <- run "USE alpha"
+        _ <- run "CREATE TABLE edges (parent INT, child INT)"
+        _ <- run "INSERT INTO edges (parent,child) VALUES (1,2),(1,3),(2,4),(3,4),(4,1)"
+        _ <- run "CREATE TABLE nodes (id INT PRIMARY KEY)"
+        _ <- run "CREATE TABLE archive (id INT PRIMARY KEY)"
+        _ <- run "WITH RECURSIVE tree(n) AS (SELECT 1 UNION SELECT e.child FROM edges e JOIN tree t ON e.parent=t.n) INSERT INTO nodes (id) SELECT n FROM tree"
+        ids "nodes" `shouldReturn` [[VInt n] | n <- [1..4]]
+        let move = "WITH moved AS (DELETE FROM nodes WHERE id<=2 RETURNING *) INSERT INTO archive SELECT * FROM moved"
+        _ <- run "BEGIN"
+        _ <- run "SAVEPOINT s"
+        _ <- run move
+        ids "archive" `shouldReturn` [[VInt 1],[VInt 2]]
+        _ <- run "ROLLBACK TO s"
+        _ <- run "COMMIT"
+        ids "archive" `shouldReturn` []
+        _ <- run move
+        ids "archive" `shouldReturn` [[VInt 1],[VInt 2]]
+        let reject = runStatementCoded session
+        isLeft <$> reject "WITH a AS (DELETE FROM nodes RETURNING id), b AS (INSERT INTO archive (id) VALUES (1) RETURNING id) SELECT id FROM a" `shouldReturn` True
+        isLeft <$> reject "WITH a AS (DELETE FROM nodes RETURNING id) SELECT 1/(id-3) FROM a" `shouldReturn` True
+        ids "nodes" `shouldReturn` [[VInt 3],[VInt 4]]
+        let loop = "WITH RECURSIVE d AS (DELETE FROM nodes RETURNING id), r(n) AS (SELECT id FROM d UNION ALL SELECT n FROM r) SELECT * FROM r"
+        failureCode <$> reject loop `shouldReturn` "recursion_limit"
+        limited <- newSessionWith alpha "root" settings 2048 (const (pure ()))
+        _ <- mustSql limited "USE alpha"
+        failureCode <$> runStatementCoded limited loop `shouldReturn` "query_memory_limit"
+        -- | 存储暂存成功后、提交之前模拟用户取消
+        let interrupted backend = backend
+                { beStageTransaction = \token ops deps -> do
+                    beStageTransaction backend token ops deps `shouldReturn` Right ()
+                    when (any deletesNodes ops) (throwIO UserInterrupt)
+                    pure (Right ())
+                , beWithDatabase = interrupted . beWithDatabase backend
+                }
+            -- | 只打断删除操作，允许恢复原来的写集
+            deletesNodes (TxnReplace "nodes" []) = True
+            deletesNodes _ = False
+        cancelled <- newSession (interrupted alpha) "root" settings
+        _ <- mustSql cancelled "USE alpha"
+        let removeNodes = runStatementCoded cancelled "WITH d AS (DELETE FROM nodes RETURNING id) SELECT * FROM d"
+        failureCode <$> removeNodes `shouldReturn` "query_cancelled"
+        _ <- mustSql cancelled "BEGIN"
+        _ <- mustSql cancelled "INSERT INTO archive (id) VALUES (5)"
+        failureCode <$> removeNodes `shouldReturn` "query_cancelled"
+        _ <- mustSql cancelled "COMMIT"
+        ids "archive" `shouldReturn` [[VInt 1],[VInt 2],[VInt 5]]
+        (qrRows <$> mustSql cancelled "SELECT id FROM nodes ORDER BY id") `shouldReturn` [[VInt 3],[VInt 4]]
+        ids "nodes" `shouldReturn` [[VInt 3],[VInt 4]]
     forM_ [True, False] $ \insertFirst ->
         it ("rechecks foreign keys against the winning commit, insert first = " ++ show insertFirst) $ withIpcStorage $ do
             base <- ipcBackend

@@ -232,6 +232,11 @@ reconcileObjects service = withTables service (catalog (OA.objectReconcile (pvBa
 -- 收集数据语句及子查询所需的表权限。
 requiredActions :: Statement -> Maybe [(Text, Text)]
 requiredActions statement = case statement of
+    With defs body -> do
+        actions <- concat <$> mapM requiredActions (concatMap cteParts defs ++ [body])
+        let local = map (T.pack . cteTable) defs
+        pure (nub [entry | entry@(name, action) <- actions, action /= "select" || name `notElem` local])
+    InsertQuery table _ source -> ((T.pack table, "insert") :) <$> requiredActions source
     SelectDistinct q -> requiredActions q
     Select{} -> Just [(ref, "select") | ref <- statementTables statement]
     Insert table _ rows -> Just ((T.pack table, "insert") : selectsOf (concat rows))

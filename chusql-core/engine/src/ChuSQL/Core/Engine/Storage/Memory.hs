@@ -66,6 +66,11 @@ instance Monad MemoryStorage where
         runMemoryStorage (k a) db'
 
 instance MonadStorage MemoryStorage where
+    -- | 只有整个复合语句成功才替换内存视图
+    withStatementView _ action = MemoryStorage $ \db -> case action db of
+        Left err -> Right (Left err, db)
+        Right (next, rows) -> Right (Right rows, next)
+
     -- \| 纯状态视图在求值期间不受外部修改
     withSchemaGuard _ action = action
 

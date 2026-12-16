@@ -16,6 +16,11 @@ data IndexResult
     deriving (Show, Eq)
 
 class (Monad m) => MonadStorage m where
+    -- | 写入型 WITH 只能在可原子替换的视图执行
+    withStatementView :: Bool -> (Database -> Either String (Database, [Row])) -> m (Either String [Row])
+    withStatementView False _ = pure (Left "writable WITH must be executed by the session")
+    withStatementView True action = fmap (fmap snd . (>>= action)) snapshot
+
     -- | 纯存储默认只使用内存，IO 执行可借用临时文件
     sortQueryRows :: Int -> Maybe Int -> RowOrdering -> [Row] -> m (Either String [Row])
     sortQueryRows budget limit spec = pure . sortWithin budget limit spec

@@ -1,4 +1,4 @@
-module ChuSQL.Core.Engine.Syntax.AST (Statement (..), DomainDefinition (..), DomainAlter (..), FromClause (..), Materialization (..), JoinKind (..), SourceId (..), ColumnId (..), Expr (..), Subquery (..), Quantifier (..), CompareOp (..), SortDir (..), OrderKey (..), makeSelect, distinctOrdering, orderPosition, orderExpression, orderKeyExpression) where
+module ChuSQL.Core.Engine.Syntax.AST (Statement (..), Cte (..), cteParts, readsOnly, DomainDefinition (..), DomainAlter (..), FromClause (..), Materialization (..), JoinKind (..), SourceId (..), ColumnId (..), Expr (..), Subquery (..), Quantifier (..), CompareOp (..), SortDir (..), OrderKey (..), makeSelect, distinctOrdering, orderPosition, orderExpression, orderKeyExpression) where
 
 import ChuSQL.Core.Engine.Runtime.Functions (FunctionId)
 import ChuSQL.Core.Engine.Runtime.Types (RuntimeValue, TypeExpr, TypeId)
@@ -31,6 +31,8 @@ data Statement
         , selectLimit :: Maybe Int
         }
     | SelectDistinct Statement
+    | With [Cte] Statement
+    | InsertQuery String [String] Statement
     | Insert String [String] [[Expr]]
     | Delete String (Maybe Expr)
     | Update String [(String, Expr)] (Maybe Expr)
@@ -86,6 +88,24 @@ data Statement
     | -- | 释放保存点：RELEASE [SAVEPOINT] 名字
       ReleaseSavepoint String
     deriving (Show, Eq)
+
+-- 工作表只在本语句内可见，键名不能由 SQL 标识符构造。
+data Cte
+    = Recursive {cteTable :: String, cteNames :: [String], keepDuplicates :: Bool, anchor :: Statement, stepQuery :: Statement}
+    | Returning {cteTable :: String, cteNames :: [String], mutation :: Statement, returningQuery :: Statement}
+    deriving (Show, Eq)
+
+-- | 收集工作表的读写语句供依赖与授权复查
+cteParts :: Cte -> [Statement]
+cteParts (Recursive _ _ _ seed step) = [seed, step]
+cteParts (Returning _ _ write result) = [write, result]
+
+-- | 判断是否只需读取快照
+readsOnly :: Statement -> Bool
+readsOnly Select{} = True
+readsOnly SelectDistinct{} = True
+readsOnly (With defs body) = readsOnly body && all (all readsOnly . cteParts) defs
+readsOnly _ = False
 
 -- | 连接类型：内连接与左外连接
 data JoinKind

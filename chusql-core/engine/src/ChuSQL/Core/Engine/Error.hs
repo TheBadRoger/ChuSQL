@@ -34,6 +34,8 @@ data ErrorRule = ErrorRule
 errorRules :: [ErrorRule]
 errorRules =
     [ ErrorRule "query_memory_limit:" StorageError "query_memory_limit"
+    , ErrorRule "query_cancelled:" StorageError "query_cancelled"
+    , ErrorRule "recursion_limit:" TypeError "recursion_limit"
     , ErrorRule "deadlock_detected:" StorageError "deadlock_detected"
     , ErrorRule "lock_timeout:" StorageError "lock_timeout"
     , ErrorRule "serialization_failure:" CatalogError "serialization_failure"

@@ -12,6 +12,7 @@ import ChuSQL.Core.Engine.Storage.IPC (runIPCStorage)
 import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Engine.Syntax.Parser (parseStatement)
 import ChuSQL.Core.Model
+import Control.Monad (void)
 import Data.Either (isLeft)
 import Data.List (isInfixOf)
 import Test.Hspec
@@ -255,6 +256,35 @@ spec = do
 
         it "reports an unknown table for a name that is not a CTE" $ do
             sql "WITH t AS (SELECT name FROM users) SELECT x.name FROM x" `shouldSatisfy` isLeft
+
+        it "uses only the last generation, including duplicate paths and empty anchors" $ do
+            values "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<4) SELECT n FROM t"
+                `shouldBe` Right [[VInt n] | n <- [1..4]]
+            values "WITH RECURSIVE t(n) AS (SELECT age FROM users WHERE id<0 UNION ALL SELECT n FROM t) SELECT n FROM t"
+                `shouldBe` Right []
+            values "WITH RECURSIVE t(n) AS (SELECT 1 FROM users UNION ALL SELECT n+1 FROM t WHERE n<2) SELECT n FROM t"
+                `shouldBe` Right (replicate 3 [VInt 1] ++ replicate 3 [VInt 2])
+        it "deduplicates the anchor and stops on cycles with UNION" $ do
+            values "WITH RECURSIVE t(n) AS (SELECT 1 FROM users UNION SELECT 3-n FROM t), copy AS (SELECT n FROM t) SELECT n FROM copy ORDER BY n"
+                `shouldBe` Right [[VInt 1], [VInt 2]]
+            values "WITH RECURSIVE t(n) AS (SELECT NULL UNION SELECT n FROM t) SELECT n FROM t"
+                `shouldBe` Right [[VNull]]
+        it "binds the recursive term even without input and bounds nontermination" $ do
+            sql "WITH RECURSIVE t(n) AS (SELECT id FROM users WHERE id<0 UNION SELECT name FROM t) SELECT n FROM t" `shouldSatisfy` isLeft
+            sql "WITH RECURSIVE t(n) AS (SELECT id FROM users WHERE id<0 UNION SELECT 'bad' FROM t) SELECT n FROM t" `shouldSatisfy` isLeft
+            sql "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n FROM t) SELECT n FROM t"
+                `shouldBe` Left "recursion_limit: depth exceeds 1000"
+            sql "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n FROM t JOIN users u ON u.id<3) SELECT n FROM t"
+                `shouldBe` Left "recursion_limit: rows exceed 100000"
+        it "returns changed rows once and exposes the staged state to later clauses" $ do
+            let transfer = parseStatement "WITH a AS (DELETE FROM users RETURNING *) INSERT INTO users SELECT * FROM a"
+            void (transfer >>= prepare testDB) `shouldBe` Right ()
+            values "WITH a AS (INSERT INTO users (id,name,age) VALUES (1,'D',18) RETURNING id), b AS (DELETE FROM users WHERE age=18 RETURNING name) SELECT name FROM users WHERE id=1"
+                `shouldBe` Right [[VStr "Alice"]]
+            values "WITH a AS (UPDATE users SET age=age+1 WHERE id=1 RETURNING id,age), b AS (DELETE FROM users WHERE id IN (SELECT id FROM a) RETURNING age) SELECT age FROM b"
+                `shouldBe` Right [[VInt 26]]
+            values "WITH a(n) AS (INSERT INTO users (id,name,age) VALUES (4,'D',18) RETURNING age+1) SELECT x.n FROM a x JOIN a y ON x.n=y.n"
+                `shouldBe` Right [[VInt 19]]
 
     describe "ChuSQL.Core.Engine (比较运算符)" $ do
         -- sql：在默认库上跑 SQL 取结果行
