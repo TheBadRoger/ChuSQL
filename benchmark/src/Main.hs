@@ -461,6 +461,8 @@ benchConfigText dataDir =
     unlines
         [ "[server]"
         , "port = 0"
+        -- 宽表快照估算约 79 MiB，另需保留查询结果。
+        , "query_memory_bytes = 268435456"
         , ""
         , "[storage]"
         , "data_dir = \"" ++ dataDir ++ "\""
