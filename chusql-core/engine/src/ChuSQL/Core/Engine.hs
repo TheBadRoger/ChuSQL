@@ -1,9 +1,9 @@
-module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writeSlice, executeWriteM, validateTableRows, relatedTables, checkReferences) where
+module ChuSQL.Core.Engine (runStatement, runStatementM, rowsOf, BoundWrite, bindWrite, writeSlice, foreignSlice, readReferenceSlice, executeWriteM, validateTableRows, relatedTables, checkReferences) where
 
 import ChuSQL.Core.Engine.Algebra.Eval (evalCondForRowM, evalExprM)
 import ChuSQL.Core.Engine.Algebra.Expr (colsInExpr, evalCondForRow, evalExpr, hasSubquery)
 import ChuSQL.Core.Engine.Domain
-import ChuSQL.Core.Engine.ForeignKey (checkReferences, relatedTables)
+import ChuSQL.Core.Engine.ForeignKey (checkReferences, readReferenceSlice, relatedTables)
 import ChuSQL.Core.Engine.Runtime.Dependencies (domainDependencies, queryTables, typeDependencies, validateDependencies)
 import ChuSQL.Core.Engine.Runtime.Query (bindQuery, executeQueryM, snapshotRange)
 import ChuSQL.Core.Engine.Runtime.Relation (bindWriteColumns, columnLayout, orderRow, resolveColumnSlot)
@@ -14,6 +14,7 @@ import ChuSQL.Core.Engine.Syntax.AST
 import ChuSQL.Core.Engine.Syntax.Parser (parseExpression)
 import ChuSQL.Core.Model
 import ChuSQL.Core.Protocol (SnapshotSlice (..))
+import Control.Monad (guard, (>=>))
 import Data.HashMap.Strict qualified as HM
 import Data.HashSet qualified as HS
 import Data.Maybe (isJust, mapMaybe)
@@ -96,6 +97,48 @@ bindWrite db statement = case statement of
 writeSlice :: Database -> Statement -> Maybe (String, SnapshotSlice, Maybe [String])
 writeSlice db statement = do
     BoundWrite catalog [_] action <- either (const Nothing) Just (bindWrite db statement)
+    actionSlice catalog action
+
+-- | 整数主键外键树只需补读新引用和删除分支
+foreignSlice :: Database -> Statement -> Maybe (String, SnapshotSlice, [Int])
+foreignSlice db statement = do
+    BoundWrite catalog dependencies action <- either (const Nothing) Just (bindWrite db statement)
+    guard (all supported dependencies && null (domainDependencies catalog (map fst dependencies)))
+    case action of
+        InsertAction name plan@(InsertPlan _ _ Nothing _ (ConstraintPlan _ _ unique)) values
+            | [("id", _)] <- unique -> do
+                rows <- either (const Nothing) Just (buildRows plan [] values)
+                ids <- traverse (lookup "id" >=> asKey) rows
+                table <- lookup name catalog
+                let parents = [key | (field, column) <- tableCols table, isJust (columnReference column), row <- rows, Just (VInt key) <- [lookup field row]]
+                Just (name, SnapshotKeys ids, parents)
+        _ -> do
+            (name, spec, _) <- actionSlice catalog action
+            parents <- case action of
+                UpdateAction _ (UpdatePlan _ edits _ _ _) ->
+                    concat <$> traverse literal [expr | BoundAssignment _ _ col expr <- edits, isJust (columnReference col)]
+                _ -> Just []
+            Just (name, spec, parents)
+  where
+    -- | 每张表至多一条出边，排除共用身份列的外键
+    supported (_, table) = case lookup "id" (tableCols table) of
+        Just col | columnPrimaryKey col && integerType (columnType col) ->
+            case [(field, key) | (field, c) <- tableCols table, Just (_, key, _) <- [columnReference c]] of
+                [] -> True
+                [(field, "id")] -> field /= "id"
+                _ -> False
+        _ -> False
+    -- | 动态改键仍按完整行集检查
+    literal (LitInt key) = Just [key]
+    literal LitNull = Just []
+    literal _ = Nothing
+    -- | 主键必须可按整数精确查找
+    asKey (VInt key) = Just key
+    asKey _ = Nothing
+
+-- | 提取单表修改的筛选条件和所需列
+actionSlice :: Database -> WriteAction -> Maybe (String, SnapshotSlice, Maybe [String])
+actionSlice catalog action = do
     (target, predicate, edits) <- case action of
         UpdateAction name (UpdatePlan _ assignments (Just condition) _ _)
             | all local assignments -> Just (name, condition, assignments)

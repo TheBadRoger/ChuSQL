@@ -59,7 +59,7 @@ fn keyed_commit_recovers_at_each_durable_boundary() -> std::io::Result<()> {
             server.flush_op_tables(op)?;
         }
         if stage >= 3 {
-            server.publish_changed_mvcc(csn, &ops, &deleted)?;
+            server.publish_changed_mvcc(csn, &ops, &[(table.clone(), deleted)])?;
         }
         if stage >= 4 {
             server.wal.write_checkpoint(csn)?;

@@ -451,6 +451,54 @@ fn patch_resolves_snapshot_order_and_rejects_rekey() -> io::Result<()> {
     mvcc.finish(&token)
 }
 
+/// 级联删除一次发布，重开后保留新增行号及旧行序
+#[test]
+fn keyed_group_keeps_snapshot_and_reopens_together() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let parent = schema();
+    let mut child = schema();
+    child.table = "child".into();
+    child.object_id = 2;
+    let schemas = vec![parent.clone(), child.clone()];
+    let initial = rows("a", "b");
+    let mvcc = Mvcc::open(directory.path())?;
+    mvcc.publish(
+        1,
+        schemas
+            .iter()
+            .map(|s| (s.clone(), initial.clone()))
+            .collect(),
+    )?;
+    let (reader, _, _) = mvcc.begin_selected(schemas.clone(), false, Some(&[]))?;
+    let added: Vec<Row> = serde_json::from_value(json!([{"id":3,"name":"c"}]))?;
+    assert!(mvcc.publish_keyed(2, &[(&child, &[], &added)])?);
+    assert!(mvcc.publish_keyed(
+        3,
+        &[(&parent, &initial[..1], &[]), (&child, &initial[..1], &[])]
+    )?);
+    let (_, old) = mvcc.read(
+        None,
+        &reader,
+        &["items".into(), "child".into()],
+        &HashMap::new(),
+        None,
+        no_lookup,
+    )?;
+    assert_eq!(old[0].1, initial);
+    assert_eq!(old[1].1, initial);
+    mvcc.finish(&reader)?;
+    drop(mvcc);
+    for _ in 0..2 {
+        let reopened = Mvcc::open(directory.path())?;
+        let (token, current, csn) = reopened.begin(schemas.clone(), false)?;
+        assert_eq!(csn, 3);
+        assert_eq!(current[0].1, initial[1..]);
+        assert_eq!(current[1].1, [initial[1].clone(), added[0].clone()]);
+        reopened.finish(&token)?;
+    }
+    Ok(())
+}
+
 /// 同键发布保留旧快照与稳定行号，重新暂存使预览失效
 #[test]
 fn keyed_publish_preserves_versions_and_invalidates_preview() -> io::Result<()> {
@@ -480,7 +528,7 @@ fn keyed_publish_preserves_versions_and_invalidates_preview() -> io::Result<()> 
     // name 是唯一键，修改后请求局部预览仍需完整行集。
     assert_eq!(mvcc.preview(&writer, vec![schema()], true)?[0].1.len(), 2);
     assert_eq!(mvcc.commit_ops(&writer)?.len(), 2);
-    assert!(mvcc.publish_keyed(2, &schema(), &initial[..1], &replacement[..1])?);
+    assert!(mvcc.publish_keyed(2, &[(&schema(), &initial[..1], &replacement[..1])])?);
     mvcc.finish(&writer)?;
     let (_, old) = mvcc.read(
         None,
@@ -514,7 +562,7 @@ fn keyed_publish_preserves_versions_and_invalidates_preview() -> io::Result<()> 
         &[],
     )?;
     mvcc.preview(&stale, vec![schema()], true)?;
-    assert!(mvcc.publish_keyed(3, &schema(), &initial[1..], &[])?);
+    assert!(mvcc.publish_keyed(3, &[(&schema(), &initial[1..], &[])])?);
     assert!(
         mvcc.commit_ops(&stale)
             .unwrap_err()

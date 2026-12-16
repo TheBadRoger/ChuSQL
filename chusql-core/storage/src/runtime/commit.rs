@@ -568,7 +568,15 @@ impl Server {
             } else {
                 None
             };
-            let prepared = self.prepare_transaction(staged.as_deref().unwrap_or(ops))?;
+            let prepared = self
+                .prepare_transaction(staged.as_deref().unwrap_or(ops))
+                .map_err(|err| {
+                    if commit.is_some() && err.to_string().starts_with("foreign key") {
+                        Error::other(format!("serialization_failure: {err}"))
+                    } else {
+                        err
+                    }
+                })?;
             if !prepared.is_empty() {
                 self.prepare_snapshot()?;
             }
@@ -969,7 +977,11 @@ impl Server {
         self.page_lsn.store(commit_lsn, Ordering::Release);
         let mut deleted = Vec::new();
         for op in ops.iter() {
-            self.apply_op(op, &mut deleted)?;
+            let mut removed = Vec::new();
+            self.apply_op(op, &mut removed)?;
+            if let WalOp::DeleteKeys { table, .. } = op {
+                deleted.push((table.clone(), removed));
+            }
         }
         if matches!(ops.as_ref(), [WalOp::Migrate { .. }]) {
             // 影子堆和索引已同步，目录已落盘，逻辑行不变。
@@ -1054,26 +1066,37 @@ impl Server {
         &self,
         csn: u64,
         ops: &[WalOp],
-        deleted: &[Row],
+        deleted: &[(String, Vec<Row>)],
     ) -> std::io::Result<()> {
         if ops.iter().any(|op| matches!(op, WalOp::Accounts { .. })) {
             return self.publish_mvcc(csn);
         }
         let schemas = self.catalog_schemas();
+        let find = |name: &str| schemas.iter().find(|s| s.table == name);
         let keyed = match ops {
-            [WalOp::DeleteKeys { table, .. }] => Some((table, &[][..])),
+            [WalOp::Insert { table, row }] => {
+                find(table).map(|s| vec![(s, &[][..], std::slice::from_ref(row))])
+            }
+            [WalOp::InsertBatch { table, rows }] => {
+                find(table).map(|s| vec![(s, &[][..], rows.as_slice())])
+            }
             [
                 WalOp::DeleteKeys { table, .. },
                 WalOp::InsertBatch {
                     table: target,
                     rows,
                 },
-            ] if table == target => Some((table, rows.as_slice())),
+            ] if table == target && deleted.len() == 1 => {
+                find(table).map(|s| vec![(s, deleted[0].1.as_slice(), rows.as_slice())])
+            }
+            _ if deleted.len() == ops.len() => deleted
+                .iter()
+                .map(|(name, rows)| Some((find(name)?, rows.as_slice(), &[][..])))
+                .collect(),
             _ => None,
         };
-        if let Some((name, inserted)) = keyed
-            && let Some(schema) = schemas.iter().find(|s| s.table == *name)
-            && self.mvcc.publish_keyed(csn, schema, deleted, inserted)?
+        if let Some(changes) = keyed
+            && self.mvcc.publish_keyed(csn, &changes)?
         {
             return Ok(());
         }

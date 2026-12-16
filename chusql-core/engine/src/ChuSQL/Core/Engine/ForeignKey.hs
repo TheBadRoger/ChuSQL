@@ -1,7 +1,9 @@
-module ChuSQL.Core.Engine.ForeignKey (relatedTables, checkReferences, checkReferenceTypes, protectReference, cascadeDelete) where
+module ChuSQL.Core.Engine.ForeignKey (relatedTables, checkReferences, checkReferenceTypes, protectReference, cascadeDelete, readReferenceSlice) where
 
 import ChuSQL.Core.Model
+import ChuSQL.Core.Protocol (SnapshotRange (..), SnapshotSlice (..))
 import Control.Monad (unless, when)
+import Control.Monad.Trans.Except (ExceptT (..), runExceptT, throwE)
 import Data.HashSet qualified as HS
 import Data.Char (toLower)
 import Data.List (isPrefixOf, nub, partition)
@@ -25,6 +27,52 @@ relatedTables db = expand
     expand names =
         let more = [name | (child, _, parent, _, _) <- links, child `elem` names || parent `elem` names, name <- [child,parent], name `notElem` names]
          in if null more then names else expand (names ++ nub more)
+
+-- | 首次写入外键树时只读取受影响的快照行
+readReferenceSlice :: Monad m => (String -> Maybe [String] -> SnapshotSlice -> m (Either String Database)) -> Database -> Bool -> (String, SnapshotSlice, [Int]) -> m (Either String [(String, (SnapshotSlice, Table))])
+readReferenceSlice fetch db deleting (target, spec, newKeys) = runExceptT $ do
+    table <- readTable target Nothing spec
+    related <- if deleting
+        then children [target] target (ids table)
+        else concat <$> mapM (parents table) [(field, parent) | (child, field, parent, _, _) <- links, child == target]
+    pure ((target, (spec, table)) : related)
+  where
+    links = edges db
+    -- | 快照请求只应返回指定的一张表
+    readTable name columns slice = do
+        tables <- ExceptT (fetch name columns slice)
+        maybe (throwE "missing foreign key snapshot") pure (lookup name tables)
+    -- | 唯一主键投影足以验证更新后的引用
+    parents table (field, parent) = do
+        let keys = newKeys ++ [key | row <- tableRows table, Just (VInt key) <- [lookup field row]]
+            slice = SnapshotKeys keys
+        found <- readTable parent (Just ["id"]) slice
+        pure [(parent, (slice, found))]
+    -- | 只沿实际命中的级联边继续查找
+    children _ _ [] = pure []
+    children seen name keys = concat <$> mapM (branch seen keys)
+        [(child, field, cascade) | (child, field, parent, _, cascade) <- links, parent == name]
+    -- | 限制删除的子行也需交给引擎检查
+    branch seen keys (child, field, cascade) = do
+        when (child `elem` seen) (throwE "foreign key: circular cascade")
+        let columns = Just ["id", field]
+            -- | 索引和无索引快照共用等值区间
+            matching key = let edge = Just (VInt key, True)
+                            in readTable child columns (SnapshotSlice (Just (SnapshotRange field edge edge)) Nothing)
+        batches <- mapM matching keys
+        let found = concatMap ids batches
+            slice = SnapshotKeys found
+        if null found
+            then pure []
+            else do
+                -- 多个父键的命中行需要恢复原始快照顺序。
+                table <- case batches of
+                    [one] -> pure one
+                    _ -> readTable child columns slice
+                rest <- if cascade then children (child : seen) child found else pure []
+                pure ((child, (slice, table)) : rest)
+    -- | 目标和级联子表均已验证为整数主键
+    ids table = [key | row <- tableRows table, Just (VInt key) <- [lookup "id" row]]
 
 -- | 仅允许引用已存在的同类型唯一列
 checkReferenceTypes :: Database -> String -> [(String, Column)] -> Either String ()

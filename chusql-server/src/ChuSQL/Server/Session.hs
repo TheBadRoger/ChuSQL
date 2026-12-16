@@ -57,6 +57,7 @@ import ChuSQL.Server.Policy (configurePasswordPolicy)
 import ChuSQL.Server.Privileges (Grant (..), PrivilegeCommand (..), PrivilegeError (..), Privileges, RoleView, affectedAccounts, affectedObject, authorize, authorizeConnect, claimObject, filterTables, listRoleViews, listSelfGrants, newPrivileges, prepareObject, privilegeCommand, reconcileObjects, runPrivilegeCommand)
 import ChuSQL.Server.Security (commitSecurity, databaseSecurity, readSecurity, writeSecurity)
 import Control.Exception (IOException, mask, onException, try)
+import Control.Monad (unless)
 import qualified Data.Aeson as A
 import qualified Data.Aeson.KeyMap as KM
 import Data.Bifunctor (first)
@@ -533,15 +534,17 @@ commitMvcc session current transaction token = do
     let modified = changedTables (txBase transaction) (txStaged transaction)
         related = Engine.relatedTables (txBase transaction) modified
         names = related ++ domainDependencies (txBase transaction) related
-        changedOnly = case modified of
-            [name] -> isJust (lookup name (txPartial transaction))
-            _ -> False
+        changedOnly = not (null modified) && all (\name -> isJust (lookup name (txPartial transaction))) modified
     preview <- bePreviewTransaction backend token names changedOnly
     case preview of
         Left err -> pure (Left (engineErrorCode err))
         Right (checkpoint, candidate) -> do
             let dependencies = [(name, table) | (name, table) <- txBase transaction, name `elem` names]
-                checked = validateDependencies dependencies candidate >> mapM_ (validateFinal candidate) modified >> Engine.checkReferences candidate modified
+                -- | 局部预览的外键由存储在写日志前校验
+                checked = do
+                    validateDependencies dependencies candidate
+                    mapM_ (validateFinal candidate) modified
+                    unless changedOnly (Engine.checkReferences candidate modified)
             case checked of
                 Left err -> pure (Left (SessionError "serialization_failure" (T.pack err)))
                 Right () -> do
@@ -801,7 +804,12 @@ loadTransaction session statement transaction = case txToken transaction of
                         _ -> Just (name, Nothing)
                     names = mapMaybe needed selected
                     -- | 局部读取不能覆盖已有暂存行
-                    fresh name = map fst selected == [name] && isNothing (lookup name partial) && isNothing (lookup name (txLoaded transaction))
+                    fresh name = map fst selected == [name] && unloaded name
+                    -- | 关联表已有读写时保留完整事务视图
+                    unloaded name = isNothing (lookup name partial) && isNothing (lookup name (txLoaded transaction))
+                    linked = case sources of
+                        [_] | length related > 1 && all unloaded wanted -> Engine.foreignSlice base statement
+                        _ -> Nothing
                     readSlice = case slice of
                         Just (table, spec) | fresh table -> Just spec
                         _ -> Nothing
@@ -813,12 +821,24 @@ loadTransaction session statement transaction = case txToken transaction of
                     else do
                         backend <- currentBackend session
                         let budget = if queryStatement statement then Just (ssQueryMemory session) else Nothing
-                        result <- case targeted of
-                            Nothing -> beReadTransaction backend budget token names readSlice
-                            Just (table, (spec, columns)) -> beReadTransaction backend Nothing token [(table, columns)] (Just spec)
+                            -- | 按同一令牌读取父键或级联子行
+                            fetch table columns spec = beReadTransaction backend Nothing token [(table, columns)] (Just spec)
+                            deleting = case statement of
+                                Delete{} -> True
+                                _ -> False
+                        result <- case linked of
+                            Just plan -> do
+                                found <- Engine.readReferenceSlice fetch base deleting plan
+                                pure $ do
+                                    parts <- found
+                                    Right ([(n, t) | (n, (_, t)) <- parts], [(n, (s, Nothing)) | (n, (s, _)) <- parts])
+                            Nothing -> case targeted of
+                                Nothing -> fmap (,[]) <$> beReadTransaction backend budget token names readSlice
+                                Just (table, (spec, columns)) -> fmap (,maybe [] pure targeted) <$> fetch table columns spec
                         pure $ do
-                            tables <- first engineErrorCode result
-                            first engineErrorCode (validateDependencies [(name, table) | (name, table) <- base, name `elem` map fst names] tables)
+                            (tables, targets) <- first engineErrorCode result
+                            let expected = if isJust linked then map fst targets else map fst names
+                            first engineErrorCode (validateDependencies [(name, table) | (name, table) <- base, name `elem` expected] tables)
                             -- | 原始快照、当前视图和保存点分别恢复
                             let merge = mapM (restorePartial transaction tables)
                                 -- | 只在本次写入视图按所需列重新绑定槽位
@@ -834,8 +854,8 @@ loadTransaction session statement transaction = case txToken transaction of
                                     { txBase = [(name, fromMaybe table (lookup name tables)) | (name, table) <- base]
                                     , txStaged = view
                                     , txSavepoints = saved
-                                    , txPartial = maybe [] pure targeted ++ filter ((`notElem` map fst names) . fst) partial
-                                    , txLoaded = (if isJust targeted then [] else names) ++ filter ((`notElem` map fst names) . fst) (txLoaded transaction)
+                                    , txPartial = targets ++ filter ((`notElem` map fst names) . fst) partial
+                                    , txLoaded = (if null targets then names else []) ++ filter ((`notElem` map fst names) . fst) (txLoaded transaction)
                                     }
                             Right (if isJust readSlice then transaction else loaded, map narrow view)
 
@@ -847,7 +867,9 @@ restorePartial transaction tables entry@(name, saved) = case lookup name tables 
         Nothing -> Right (name, original)
         Just _ -> do
             prior <- maybe mismatch (Right . tableRows) (lookup name (txBase transaction))
-            rows <- overlay prior (tableRows saved) (tableRows original)
+            rows <- if null prior
+                then Right (tableRows original ++ tableRows saved)
+                else overlay prior (tableRows saved) (tableRows original)
             Right (name, original{tableRows = rows})
   where
     mismatch = Left (SessionError "serialization_failure" "partial write snapshot mismatch")
@@ -899,7 +921,8 @@ stageMvcc session transaction = case txToken transaction of
             -- | 单键完整行沿用原路径，批量写按快照顺序合并
             changes (name, table) = case lookup name (txPartial transaction) of
                 Just (spec, columns) -> case keysFor spec of
-                    Just [key] | null rows || isNothing columns ->
+                    Just [] | null prior -> [TxnUpsert name rows]
+                    Just [key] | modified == [name] && (null rows || isNothing columns) ->
                         TxnDelete name [key] : [TxnUpsert name rows | not (null rows)]
                     keys -> [TxnPatch name (maybe spec SnapshotKeys keys) patches]
                 Nothing -> [TxnReplace name rows]

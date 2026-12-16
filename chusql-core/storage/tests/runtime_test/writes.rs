@@ -57,6 +57,71 @@ fn foreign_keys_guard_the_entire_group() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// 多级级联在末级受限时不发布部分写集
+#[test]
+fn restricted_cascade_is_atomic_with_and_without_indexes() -> Result<(), Box<dyn std::error::Error>>
+{
+    use serde_json::json;
+    let (c, data) = start_server();
+    request_ok(
+        &c,
+        json!({"method":"create_table","table":"p","columns":[{"name":"id","ty":"int","primary_key":true}]}),
+    )?;
+    for (table, parent, cascade) in [("c", "p", true), ("g", "c", true), ("r", "g", false)] {
+        request_ok(
+            &c,
+            json!({"method":"create_table","table":table,"columns":[
+            {"name":"id","ty":"int","primary_key":true},
+            {"name":"pid","ty":"int","references":[parent,"id",cascade]}]}),
+        )?;
+    }
+    request_ok(
+        &c,
+        json!({"method":"apply_transaction","ops":[
+            {"op":"upsert","table":"p","rows":[{"id":1},{"id":2}]},
+            {"op":"upsert","table":"c","rows":[{"id":10,"pid":1},{"id":11,"pid":1},{"id":12,"pid":2}]},
+            {"op":"upsert","table":"g","rows":[{"id":20,"pid":11},{"id":21,"pid":12}]},
+            {"op":"upsert","table":"r","rows":[{"id":30,"pid":20}]}
+        ]}),
+    )?;
+    let directory = data.path().join("databases/main");
+    let delete = json!({"method":"delete_keys","table":"p","keys":[1]});
+    for indexed in [false, true] {
+        if indexed {
+            for table in ["c", "g", "r"] {
+                request_ok(
+                    &c,
+                    json!({"method":"create_index","table":table,"column":"pid"}),
+                )?;
+            }
+        }
+        let before = persisted_files(&directory)?;
+        let denied = send(&c, &delete.to_string());
+        assert!(denied.contains("r.pid references g.id"), "{denied}");
+        assert_eq!(persisted_files(&directory)?, before);
+    }
+    request_ok(&c, json!({"method":"delete_keys","table":"r","keys":[30]}))?;
+    request_ok(&c, delete)?;
+    drop(c);
+    let reopened = start_server_in(data.path());
+    for (table, rows) in [
+        ("p", json!([{"id":2}])),
+        ("c", json!([{"id":12,"pid":2}])),
+        ("g", json!([{"id":21,"pid":12}])),
+        ("r", json!([])),
+    ] {
+        let scan = send(
+            &reopened,
+            &json!({"method":"scan","table":table}).to_string(),
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&scan)?["rows"],
+            rows
+        );
+    }
+    Ok(())
+}
+
 /// 保存文件名和内容以核对拒绝写入时的目录状态
 fn persisted_files(
     directory: &std::path::Path,

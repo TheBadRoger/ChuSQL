@@ -3,6 +3,7 @@ use crate::catalog::normalize_type;
 use crate::heap::scalar_int;
 use crate::protocol::{Row, SchemaColumn, reserved_table, valid_storage_name};
 use crate::wal::WalOp;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Error, Result};
 
@@ -15,6 +16,25 @@ struct Reference {
     key: String,
     cascade: bool,
     integer: bool,
+}
+
+impl Reference {
+    /// 限定索引查找和外键判等的值类型
+    fn valid(&self, value: &Value) -> bool {
+        if self.integer {
+            value.is_i64()
+        } else {
+            value.is_string()
+        }
+    }
+
+    /// 复用语句和事务的外键错误
+    fn violation(&self) -> Error {
+        Error::other(format!(
+            "foreign key violation: {}.{} references {}.{}",
+            self.child, self.field, self.parent, self.key
+        ))
+    }
 }
 
 /// 校验父列类型和唯一性，拒绝跨库及系统表引用
@@ -143,10 +163,98 @@ impl Server {
         }
     }
 
-    /// 用提交时的父键集合检查子行，拒绝悬空引用
+    /// 先取命中行，再按日志顺序合并本组修改
+    fn matching_rows(
+        &self,
+        table: &str,
+        column: &str,
+        keys: &HashSet<Value>,
+        ops: &[WalOp],
+    ) -> Result<Vec<Row>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows = self.with_existing_table(table, |heap| {
+            let mut found = Vec::new();
+            for key in keys {
+                let bound = Some((key, true));
+                let Some(batch) = heap.scan_range(column, bound, bound)? else {
+                    return heap.scan();
+                };
+                found.extend(batch);
+            }
+            Ok(found)
+        })?;
+        Self::apply_row_changes(&mut rows, ops.iter().filter(|op| op.table() == Some(table)));
+        rows.retain(|row| row.get(column).is_some_and(|v| keys.contains(v)));
+        Ok(rows)
+    }
+
+    /// 收集新增引用和可能消失或重复的父键
+    fn affected_keys(&self, edge: &Reference, ops: &[WalOp]) -> Result<Option<HashSet<Value>>> {
+        let mut keys = HashSet::new();
+        for op in ops {
+            let parent = op.table() == Some(&edge.parent);
+            if !parent && op.table() != Some(&edge.child) {
+                continue;
+            }
+            let rows = match op {
+                WalOp::Insert { row, .. } => std::slice::from_ref(row),
+                WalOp::InsertBatch { rows, .. } => rows.as_slice(),
+                WalOp::DeleteKeys { table, keys: ids } => {
+                    if parent {
+                        self.with_existing_table(table, |heap| {
+                            for &id in ids {
+                                for row in heap.get_all_by_column_key("id", id)? {
+                                    if let Some(v) = row.get(&edge.key).filter(|v| !v.is_null()) {
+                                        keys.insert(v.clone());
+                                    }
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    continue;
+                }
+                _ => return Ok(None),
+            };
+            let column = if parent { &edge.key } else { &edge.field };
+            for value in rows
+                .iter()
+                .filter_map(|r| r.get(column))
+                .filter(|v| !v.is_null())
+            {
+                keys.insert(value.clone());
+            }
+        }
+        Ok(keys.iter().all(|v| edge.valid(v)).then_some(keys))
+    }
+
+    /// 只对最终缺失的父键查找剩余引用
+    fn check_keys(&self, edge: &Reference, mut keys: HashSet<Value>, ops: &[WalOp]) -> Result<()> {
+        let parents = self.matching_rows(&edge.parent, &edge.key, &keys, ops)?;
+        for row in parents {
+            if !keys.remove(&row[&edge.key]) {
+                return Err(Error::other("foreign key: invalid or duplicate parent key"));
+            }
+        }
+        if !self
+            .matching_rows(&edge.child, &edge.field, &keys, ops)?
+            .is_empty()
+        {
+            return Err(edge.violation());
+        }
+        Ok(())
+    }
+
+    /// 整表替换或结构变更时复核完整行集
     pub(super) fn validate_references(&self, ops: &[WalOp]) -> Result<()> {
         let mut tables = HashMap::new();
         for edge in self.references(ops)? {
+            if let Some(keys) = self.affected_keys(&edge, ops)? {
+                self.check_keys(&edge, keys, ops)?;
+                continue;
+            }
             for table in [&edge.child, &edge.parent] {
                 if !tables.contains_key(table) {
                     tables.insert(table.clone(), self.reference_rows(table, ops)?);
@@ -158,12 +266,7 @@ impl Server {
                 .filter_map(|r| r.get(&edge.key))
                 .filter(|v| !v.is_null())
             {
-                if !(if edge.integer {
-                    value.is_i64()
-                } else {
-                    value.is_string()
-                }) || !keys.insert(value)
-                {
+                if !edge.valid(value) || !keys.insert(value) {
                     return Err(Error::other("foreign key: invalid or duplicate parent key"));
                 }
             }
@@ -173,10 +276,7 @@ impl Server {
                 .filter(|v| !v.is_null())
             {
                 if !keys.contains(value) {
-                    return Err(Error::other(format!(
-                        "foreign key violation: {}.{} references {}.{}",
-                        edge.child, edge.field, edge.parent, edge.key
-                    )));
+                    return Err(edge.violation());
                 }
             }
         }
@@ -196,7 +296,35 @@ impl Server {
                 keys: Vec::new(),
             };
             let edges = self.references(&[request])?;
+            let keys = ids.iter().copied().map(Value::from).collect();
             for edge in edges.into_iter().filter(|e| e.parent == name && e.cascade) {
+                let matched = self.matching_rows(&edge.child, &edge.field, &keys, &changes)?;
+                if matched.is_empty() {
+                    continue;
+                }
+                // 无法用唯一整数身份键覆盖全部命中行时保留整表替换。
+                let selected = matched
+                    .iter()
+                    .map(|r| r.get("id").and_then(Value::as_i64))
+                    .collect::<Option<HashSet<_>>>();
+                if let Some(removed) = selected
+                    && removed.len() == matched.len()
+                    && self.with_existing_table(&edge.child, |heap| {
+                        for &id in &removed {
+                            if heap.id_key_count(&crate::heap::key_of(id))? != 1 {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    })?
+                {
+                    changes.push(WalOp::DeleteKeys {
+                        table: edge.child.clone(),
+                        keys: removed.iter().copied().collect(),
+                    });
+                    pending.push((edge.child, removed));
+                    continue;
+                }
                 let mut rows = self.reference_rows(&edge.child, &changes)?;
                 let count = rows.len();
                 let mut removed = HashSet::new();

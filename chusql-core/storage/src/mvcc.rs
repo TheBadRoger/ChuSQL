@@ -54,6 +54,58 @@ impl TableSnapshot {
 }
 
 impl History {
+    /// 对照实际删除行关闭旧版本，追加行沿用原编号或分配新编号
+    fn keyed_versions(
+        &self,
+        csn: u64,
+        deleted: &[Row],
+        inserted: &[Row],
+        next: &mut u64,
+    ) -> Option<BTreeMap<u64, Vec<Version>>> {
+        let mut rows = BTreeMap::new();
+        for row in deleted {
+            let key = row.get("id")?.as_i64()?;
+            let id = (*self.ids.get(&key)?)?;
+            let mut chain = self.rows.get(&id)?.clone();
+            chain
+                .last_mut()
+                .filter(|v| v.end.is_none() && v.row == *row)?
+                .end = Some(csn);
+            if rows.insert(id, chain).is_some() {
+                return None;
+            }
+        }
+        let mut tail = self.tail;
+        let mut seen = HashSet::new();
+        for row in inserted {
+            let key = row.get("id")?.as_i64()?;
+            if !seen.insert(key) {
+                return None;
+            }
+            let chain = match self.ids.get(&key) {
+                Some(Some(id)) => rows.get_mut(id)?,
+                Some(None) => return None,
+                None => {
+                    *next = next.checked_add(1)?;
+                    rows.entry(*next).or_default()
+                }
+            };
+            tail = tail.checked_add(1)?;
+            let value_begin = chain
+                .last()
+                .filter(|old| old.row == *row)
+                .map_or(csn, |old| old.value_begin);
+            chain.push(Version {
+                begin: csn,
+                end: None,
+                value_begin,
+                order: tail,
+                row: row.clone(),
+            });
+        }
+        (!rows.is_empty()).then_some(rows)
+    }
+
     /// 从活动版本重建整数键映射，重复键标为不可直达
     fn rebuild_ids(&mut self) {
         self.ids.clear();
@@ -485,6 +537,13 @@ fn plans(state: &State, token: &str, ops: &[StorageOp]) -> io::Result<Vec<Change
             state.durable.tables.get(&schema.object_id).ok_or_else(|| {
                 io::Error::other("serialization_failure: transaction table removed")
             })?;
+        if let [StorageOp::Upsert { rows, .. }] = ops {
+            return Ok(vec![Change {
+                table: schema.object_id,
+                removed: BTreeSet::new(),
+                appended: rows.clone(),
+            }]);
+        }
         if patches.contains_key(&schema.object_id) {
             return Err(io::Error::other("mixed snapshot patch"));
         }
@@ -609,33 +668,46 @@ fn preview_rows(
     ops: &[StorageOp],
     changed_only: bool,
 ) -> io::Result<TableRows> {
-    // 新行只沿用被移除行的唯一值时，不会与未改动的行冲突。
+    // 新键必须能证明未被占用，外键在写日志前按最终写集复查。
     if changed_only
-        && let [schema] = schemas
-        && let [change] = tx.plan.as_slice()
-        && change.table == schema.object_id
-        && schema
-            .columns
-            .iter()
-            .filter(|c| c.unique || c.primary_key || c.name == "id")
-            .all(|c| {
-                let prior: HashSet<_> = change
-                    .removed
-                    .iter()
-                    .filter_map(|&id| {
-                        state.durable.tables[&change.table]
-                            .version(id, tx.snapshot)?
-                            .row
-                            .get(&c.name)
+        && tx.plan.iter().all(|change| {
+            let Some(schema) = schemas.iter().find(|s| s.object_id == change.table) else {
+                return false;
+            };
+            let history = &state.durable.tables[&change.table];
+            schema
+                .columns
+                .iter()
+                .filter(|c| c.unique || c.primary_key || c.name == "id")
+                .all(|c| {
+                    let prior: HashSet<_> = change
+                        .removed
+                        .iter()
+                        .filter_map(|&id| history.version(id, tx.snapshot)?.row.get(&c.name))
+                        .collect();
+                    change.appended.iter().all(|row| {
+                        row.get(&c.name).is_none_or(|v| {
+                            prior.contains(v)
+                                || c.name == "id"
+                                    && v.as_i64()
+                                        .is_some_and(|key| !history.ids.contains_key(&key))
+                        })
                     })
-                    .collect();
-                change
-                    .appended
-                    .iter()
-                    .all(|row| row.get(&c.name).is_none_or(|v| prior.contains(v)))
-            })
+                })
+        })
     {
-        return Ok(vec![(schema.table.clone(), change.appended.clone())]);
+        return Ok(schemas
+            .iter()
+            .map(|schema| {
+                let rows = tx
+                    .plan
+                    .iter()
+                    .find(|change| change.table == schema.object_id)
+                    .map(|change| change.appended.clone())
+                    .unwrap_or_default();
+                (schema.table.clone(), rows)
+            })
+            .collect());
     }
     let mut tables: BTreeMap<_, _> = schemas
         .iter()
@@ -1109,125 +1181,89 @@ impl Mvcc {
         Ok(())
     }
 
-    /// 已刷盘的同键更新或删除只发布受影响的版本链
+    /// 所有表都能按整数键对齐时只同步一个增量帧
     pub(crate) fn publish_keyed(
         &self,
         csn: u64,
-        schema: &TableSchemaWire,
-        deleted: &[Row],
-        inserted: &[Row],
+        changes: &[(&TableSchemaWire, &[Row], &[Row])],
     ) -> io::Result<bool> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| io::Error::other("MVCC lock poisoned"))?;
-        let table = schema.object_id;
-        let Some(history) = state.durable.tables.get(&table) else {
-            return Ok(false);
-        };
-        if deleted.is_empty()
-            || csn <= state.durable.csn
-            || !history.live
-            || history.schema.schema_version != schema.schema_version
-            || history.schema.columns != schema.columns
-            || history.schema.table != schema.table
-            || history.schema.database_id != schema.database_id
-            || self.needs_snapshot(&state.durable)?
-        {
+        if changes.is_empty() || csn <= state.durable.csn || self.needs_snapshot(&state.durable)? {
             return Ok(false);
         }
-        let mut rows = BTreeMap::new();
-        let mut keys = HashMap::new();
-        for row in deleted {
-            let Some(key) = row.get("id").and_then(serde_json::Value::as_i64) else {
-                return Ok(false);
-            };
-            let Some(&Some(id)) = history.ids.get(&key) else {
-                return Ok(false);
-            };
-            if keys.insert(key, id).is_some() {
-                return Ok(false);
-            }
-            let mut chain = history.rows[&id].clone();
-            let Some(old) = chain
-                .last_mut()
-                .filter(|v| v.end.is_none() && v.row == *row)
-            else {
-                return Ok(false);
-            };
-            old.end = Some(csn);
-            rows.insert(id, chain);
-        }
-        // 堆表只向末尾追加，保留未修改行的序号和历史版本。
-        let mut tail = history.tail;
-        for row in inserted {
-            let Some(id) = row
-                .get("id")
-                .and_then(serde_json::Value::as_i64)
-                .and_then(|key| keys.remove(&key))
-            else {
-                return Ok(false);
-            };
-            let Some(order) = tail.checked_add(1) else {
-                return Ok(false);
-            };
-            tail = order;
-            let chain = rows
-                .get_mut(&id)
-                .ok_or_else(|| io::Error::other("MVCC row missing"))?;
-            let old = chain
-                .last()
-                .ok_or_else(|| io::Error::other("MVCC chain empty"))?;
-            let value_begin = if old.row == *row {
-                old.value_begin
-            } else {
-                csn
-            };
-            chain.push(Version {
-                begin: csn,
-                end: None,
-                value_begin,
-                order,
-                row: row.clone(),
-            });
-        }
-        let update = TableDelta {
-            schema: schema.clone(),
-            changed: csn,
-            live: true,
-            rows,
-            removed: Vec::new(),
-        };
         let mut delta = Delta {
             format: 1,
             csn,
             next_row: state.durable.next_row,
             oldest: oldest_snapshot(&state).unwrap_or(csn),
-            tables: BTreeMap::from([(table, update)]),
+            tables: BTreeMap::new(),
             removed: Vec::new(),
         };
+        for &(schema, deleted, inserted) in changes {
+            let table = schema.object_id;
+            let Some(history) = state.durable.tables.get(&table) else {
+                return Ok(false);
+            };
+            if !history.live
+                || history.schema.schema_version != schema.schema_version
+                || history.schema.columns != schema.columns
+                || history.schema.table != schema.table
+                || history.schema.database_id != schema.database_id
+                || delta.tables.contains_key(&table)
+            {
+                return Ok(false);
+            }
+            let Some(rows) = history.keyed_versions(csn, deleted, inserted, &mut delta.next_row)
+            else {
+                return Ok(false);
+            };
+            delta.tables.insert(
+                table,
+                TableDelta {
+                    schema: schema.clone(),
+                    changed: csn,
+                    live: true,
+                    rows,
+                    removed: Vec::new(),
+                },
+            );
+        }
         self.append_delta(&delta)?;
-        let update = delta
-            .tables
-            .remove(&table)
-            .ok_or_else(|| io::Error::other("MVCC delta missing"))?;
-        if let Some(pending) = &mut state.pending_prune {
-            pending.extend(update.rows.keys().map(|&id| (table, id)));
+        for (table, update) in delta.tables {
+            if let Some(pending) = &mut state.pending_prune {
+                pending.extend(update.rows.keys().map(|&id| (table, id)));
+            }
+            let history = Arc::make_mut(
+                state
+                    .durable
+                    .tables
+                    .get_mut(&table)
+                    .ok_or_else(|| io::Error::other("MVCC table missing"))?,
+            );
+            for (id, chain) in update.rows {
+                let latest = chain
+                    .last()
+                    .ok_or_else(|| io::Error::other("MVCC chain empty"))?;
+                let key = latest
+                    .row
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .ok_or_else(|| io::Error::other("MVCC key missing"))?;
+                if latest.end.is_some() {
+                    history.ids.remove(&key);
+                } else {
+                    history.ids.insert(key, Some(id));
+                    history.tail = history.tail.max(latest.order);
+                }
+                history.rows.insert(id, chain);
+            }
+            history.changed = csn;
+            history.schema = update.schema;
         }
-        let history = Arc::make_mut(
-            state
-                .durable
-                .tables
-                .get_mut(&table)
-                .ok_or_else(|| io::Error::other("MVCC table missing"))?,
-        );
-        for key in keys.keys() {
-            history.ids.remove(key);
-        }
-        history.rows.extend(update.rows);
-        history.tail = tail;
-        history.changed = csn;
-        history.schema = update.schema;
+        state.durable.next_row = delta.next_row;
         state.durable.csn = csn;
         prune_state(&mut state, delta.oldest);
         self.changed.notify_all();

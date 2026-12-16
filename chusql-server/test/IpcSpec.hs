@@ -14,7 +14,7 @@ import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (evaluate)
 import Control.Monad (forM_, void, when)
 import Data.Either (isLeft, lefts)
-import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (sort)
 import ServerFixtures
 import System.Mem.StableName (makeStableName)
@@ -26,6 +26,24 @@ import qualified Data.Aeson.KeyMap as KM
 import qualified Data.Text as T
 
 -- 通过真实存储检查服务端并发、事务及会话隔离。
+
+-- | 记录快照及预览实际传回的各行列名
+trackTransfers :: IORef [[[String]]] -> Backend -> Backend
+trackTransfers transfers backend =
+    backend
+        { beReadTransaction = \budget token names slice -> do
+            result <- beReadTransaction backend budget token names slice
+            mapM_ record result
+            pure result
+        , bePreviewTransaction = \token names partial -> do
+            result <- bePreviewTransaction backend token names partial
+            mapM_ (record . snd) result
+            pure result
+        , beWithDatabase = trackTransfers transfers . beWithDatabase backend
+        }
+  where
+    -- | 空行集也计一次请求
+    record tables = modifyIORef' transfers (++ [[sort (map fst row) | (_, table) <- tables, row <- tableRows table]])
 
 -- | 同一进程里开两个库：会话之间不串数据，也不互相挡路
 ipcConcurrencySpec :: Spec
@@ -93,6 +111,42 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         failureCode <$> runStatementCoded second "COMMIT" `shouldReturn` "serialization_failure"
         _ <- mustSql second "ROLLBACK"
         (qrRows <$> mustSql first "SELECT SUM(active) FROM shifts") `shouldReturn` [[VInt 1]]
+
+    it "reads only matching foreign keys and merges partial inserts across savepoints" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        settings <- tempSettingsPath "foreign-slice"
+        transfers <- newIORef []
+        session <- newSession (trackTransfers transfers alpha) "alpha" settings
+        let run = void . mustSql session
+        mapM_ run
+            [ "USE alpha", "CREATE TABLE p (id INT PRIMARY KEY, note TEXT)"
+            , "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p(id) ON DELETE CASCADE, note TEXT)"
+            , "CREATE INDEX ON c (pid)"
+            , "CREATE TABLE g (id INT PRIMARY KEY, cid INT REFERENCES c(id) ON DELETE CASCADE)"
+            , "INSERT INTO p (id) VALUES (1),(2),(3)"
+            , "INSERT INTO c (id,pid) VALUES (10,1),(11,1),(12,2)"
+            , "INSERT INTO g (id,cid) VALUES (100,10),(101,11),(102,12)"
+            ]
+        writeIORef transfers []
+        run "INSERT INTO c (id,pid) VALUES (13,3)"
+        run "UPDATE c SET pid = 2 WHERE id = 13"
+        readIORef transfers `shouldReturn`
+            [ [], [["id"]], [["id","note","pid"]]
+            , [["id","note","pid"]], [["id"],["id"]], [["id","note","pid"]]
+            ]
+        denied <- runStatementCoded session "UPDATE c SET pid = 99 WHERE id = 13"
+        failureMessage denied `shouldSatisfy` T.isInfixOf "foreign key violation"
+        run "BEGIN"
+        run "SAVEPOINT original"
+        run "INSERT INTO c (id,pid) VALUES (14,2)"
+        (qrRows <$> mustSql session "SELECT pid FROM c WHERE id = 14") `shouldReturn` [[VInt 2]]
+        run "ROLLBACK TO original"
+        run "COMMIT"
+        run "DELETE FROM p WHERE id = 1"
+        (qrRows <$> mustSql session "SELECT id, pid FROM c ORDER BY id") `shouldReturn` [[VInt 12,VInt 2],[VInt 13,VInt 2]]
+        (qrRows <$> mustSql session "SELECT id FROM g") `shouldReturn` [[VInt 102]]
 
     it "restores cascaded rows at a savepoint and publishes them together" $ withIpcStorage $ do
         base <- ipcBackend
@@ -582,23 +636,8 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         mustRun (beStatement alpha "CREATE TABLE logs (k INT, qty INT, note TEXT)")
         mustRun (beStatement alpha "INSERT INTO logs (k, qty, note) VALUES (1, 2, 'x'), (2, 3, 'y'), (1, 2, 'x'), (1, 2, 'z')")
         transfers <- newIORef []
-        -- | 核对局部读列与提交预览行数
-        let record tables = modifyIORef' transfers (++ [[sort (map fst row) | (_, table) <- tables, row <- tableRows table]])
-            -- | 各工作库共用传输记录
-            tracked backend =
-                backend
-                    { beReadTransaction = \budget token names slice -> do
-                        result <- beReadTransaction backend budget token names slice
-                        mapM_ record result
-                        pure result
-                    , bePreviewTransaction = \token names partial -> do
-                        result <- bePreviewTransaction backend token names partial
-                        mapM_ (record . snd) result
-                        pure result
-                    , beWithDatabase = tracked . beWithDatabase backend
-                    }
         settings <- tempSettingsPath "batch-writes"
-        session <- newSession (tracked alpha) (T.pack testDatabaseName) settings
+        session <- newSession (trackTransfers transfers alpha) (T.pack testDatabaseName) settings
         _ <- mustSql session "USE alpha"
         _ <- mustSql session "UPDATE items SET qty = qty + 1, qty = qty + 2 WHERE id >= 2 AND id < 4"
         _ <- mustSql session "DELETE FROM items WHERE id IN (4, 1, 4, 99)"
