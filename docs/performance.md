@@ -6,7 +6,9 @@
 
 ## 复现方法
 
-在 Linux 仓库根目录执行以下命令。本次测量用 Clang 19 汇编 GHC 生成的解析器代码，需确保 `clang-19` 在 `PATH` 中。
+[基准项目配置](../benchmark/stack.yaml)对本地 Haskell 包启用 `-O2`，一次构建一个包。基准在各包的 `.stack-work/benchmark/` 下单独保存构建产物，占用额外磁盘空间。运行项目门禁后，基准仍可复用这些文件。
+
+在 Linux 仓库根目录执行以下命令。
 
 ```bash
 mkdir -p logs/benchmark-tmp
@@ -15,7 +17,7 @@ export LD_LIBRARY_PATH="$PWD/chusql-core/storage/target/release"
 export GHC_CHARENC=UTF-8
 cargo build --manifest-path chusql-core/storage/Cargo.toml --release
 cd benchmark
-stack build chusql-core-model chusql-core-engine chusql-server chusql-bootstrap benchmark4csql --force-dirty --ghc-options="-O2 -pgma clang-19" --jobs 1
+stack build
 stack exec -- benchmark4csql 10000 50000
 ```
 
@@ -29,17 +31,19 @@ $env:TEMP = $benchmarkTemp
 $env:TMP = $benchmarkTemp
 $env:PATH = (Join-Path $repoRoot 'chusql-core/storage/target/release') + ';' + $env:PATH
 $env:GHC_CHARENC = 'UTF-8'
-stack build chusql-core-model chusql-core-engine chusql-server chusql-bootstrap benchmark4csql --force-dirty --ghc-options=-O2 --jobs 1
+stack build
 stack exec -- benchmark4csql 10000 50000
 ```
 
-两个参数依次指定用户数和订单数，最小值均为 100。程序核对查询行数、点查结果、批量写入和回滚结果。确认进程正常退出，输出中有 `PRESSURE_OK` 和 `BENCHMARK_OK`，且没有 SQL 失败信息。
+两个参数依次指定用户数和订单数，最小值均为 100。源码和配置未变时，在同一终端的 `benchmark/` 目录重复执行最后一条命令即可。修改代码后重新运行构建命令，Stack 会复用未改动的模块。
+
+程序核对查询行数、点查结果、批量写入和回滚结果。确认进程正常退出，输出中有 `PRESSURE_OK` 和 `BENCHMARK_OK`，且没有 SQL 失败信息。
 
 ## 测量条件
 
 - 2026-12-16，Debian 13（WSL2），数据目录位于 ext4。
 - AMD Ryzen 7 7840H，16 个逻辑处理器，可见内存 23.5 GiB。
-- GHC 9.10.3，本地 Haskell 包使用 `-O2`，Rust 动态库使用 release 构建。
+- GHC 9.10.3，本地 Haskell 包使用 `-O2`，该样本使用 Clang 19 汇编。Rust 动态库使用 release 构建。
 - 10,000 名用户和 50,000 笔订单。年龄按 100 个值循环，订单按用户循环分配。另有 5,000 行各含 512 字节字符串的宽表。
 - 基准临时服务端的单条查询预算为 256 MiB。宽表快照估算约需 79 MiB，超过[服务端默认的 64 MiB 预算](config.md)，还需为结果留出空间。
 

@@ -1,5 +1,11 @@
 resolver: lts-24.59
 
+# 隔离基准与日常 --fast 构建，复用各自的目标文件。
+work-dir: .stack-work/benchmark
+jobs: 1
+ghc-options:
+    "$locals": -O2
+
 extra-deps:
     - archive: https://repo.chunana.cn/ChuNa7a/ChuSQL-HaskellDriver/archive/main.tar.gz
 

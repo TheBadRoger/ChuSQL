@@ -1052,39 +1052,41 @@ parseStatement input =
         Left err -> Left (safeParseError input err)
         Right q -> Right q
   where
-    -- \| 按关键字分派到各语句解析器
+    -- 按序选择语句，避免长串 <|> 在优化时膨胀
     statementP =
-        withStatement
-            <|> transactionStatement
-            <|> selectStatement
-            <|> try (CreateDatabase <$> (keyword "create" *> keyword "database" *> identifier))
-            <|> try (DropDatabase <$> (keyword "drop" *> keyword "database" *> identifier))
-            <|> (UseDatabase <$> (keyword "use" *> identifier))
-            <|> try (ShowDatabases <$ (keyword "show" *> keyword "databases"))
-            <|> try (ShowDomains <$ (keyword "show" *> keyword "domains"))
-            <|> try createEnumStatement
-            <|> try createDomainStatement
-            <|> try alterDomainStatement
-            <|> try (DropDomain <$> (keyword "drop" *> keyword "domain" *> identifier))
-            <|> try (DropDomain <$> (keyword "drop" *> keyword "type" *> identifier))
-            <|> insertStatement
-            <|> deleteStatement
-            <|> updateStatement
-            <|> try createUserStatement
-            <|> try alterUserStatement
-            <|> try alterRoleStatement
-            <|> try (ShowGrants <$ (keyword "show" *> keyword "grants"))
-            <|> try (ShowRoles <$ (keyword "show" *> keyword "roles"))
-            <|> try dropUserStatement
-            <|> try createRoleStatement
-            <|> try dropRoleStatement
-            <|> try grantStatement
-            <|> try revokeStatement
-            <|> try createIndexStatement
-            <|> try createTableStatement
-            <|> try dropIndexStatement
-            <|> try alterTableStatement
-            <|> dropTableStatement
+        choice
+            [ withStatement
+            , transactionStatement
+            , selectStatement
+            , try (CreateDatabase <$> (keyword "create" *> keyword "database" *> identifier))
+            , try (DropDatabase <$> (keyword "drop" *> keyword "database" *> identifier))
+            , UseDatabase <$> (keyword "use" *> identifier)
+            , try (ShowDatabases <$ (keyword "show" *> keyword "databases"))
+            , try (ShowDomains <$ (keyword "show" *> keyword "domains"))
+            , try createEnumStatement
+            , try createDomainStatement
+            , try alterDomainStatement
+            , try (DropDomain <$> (keyword "drop" *> keyword "domain" *> identifier))
+            , try (DropDomain <$> (keyword "drop" *> keyword "type" *> identifier))
+            , insertStatement
+            , deleteStatement
+            , updateStatement
+            , try createUserStatement
+            , try alterUserStatement
+            , try alterRoleStatement
+            , try (ShowGrants <$ (keyword "show" *> keyword "grants"))
+            , try (ShowRoles <$ (keyword "show" *> keyword "roles"))
+            , try dropUserStatement
+            , try createRoleStatement
+            , try dropRoleStatement
+            , try grantStatement
+            , try revokeStatement
+            , try createIndexStatement
+            , try createTableStatement
+            , try dropIndexStatement
+            , try alterTableStatement
+            , dropTableStatement
+            ]
 
 -- | 解析一个裸表达式（CHECK 约束原文用）
 parseExpression :: String -> Either String Expr
