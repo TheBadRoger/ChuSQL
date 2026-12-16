@@ -5,6 +5,7 @@
 .codex
 .aws
 **/.stack-work
+**/.stack-work-benchmark
 **/target
 **/dist
 **/dist-newstyle

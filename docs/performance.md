@@ -6,7 +6,7 @@
 
 ## 复现方法
 
-[基准项目配置](../benchmark/stack.yaml)对本地 Haskell 包启用 `-O2`，一次构建一个包。基准在各包的 `.stack-work/benchmark/` 下单独保存构建产物，占用额外磁盘空间。运行项目门禁后，基准仍可复用这些文件。
+[基准项目配置](../benchmark/stack.yaml)对本地 Haskell 包启用 `-O2`，一次构建一个包。基准在各包的 `.stack-work-benchmark/` 下单独保存构建产物，占用额外磁盘空间。运行项目门禁后，基准仍可复用这些文件。
 
 在 Linux 仓库根目录执行以下命令。
 

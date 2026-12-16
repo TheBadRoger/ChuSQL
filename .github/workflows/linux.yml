@@ -88,7 +88,7 @@ jobs:
             chusql-bootstrap/.stack-work
             chusql-server/.stack-work
             chusql-cli/.stack-work
-            benchmark/.stack-work
+            **/.stack-work-benchmark
           key: ${{ runner.os }}-stack-${{ hashFiles('**/stack.yaml', '**/stack.yaml.lock') }}
           restore-keys: ${{ runner.os }}-stack-
 

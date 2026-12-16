@@ -8,6 +8,7 @@
 # Haskell / Stack / Cabal —— chusql-core/engine
 # ------------------------------------------------------------
 .stack-work/
+.stack-work-benchmark/
 dist-newstyle/
 dist/
 *.hi
