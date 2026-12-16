@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+# 升级或卸载前停止由 systemd 管理的服务。
+
+case "${1:-remove}" in
+    remove|upgrade|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            systemctl stop chusql-server.service 2>/dev/null || true
+        fi
+        ;;
+esac

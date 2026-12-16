@@ -1,0 +1,13 @@
+Package: chusql
+Version: @VERSION@
+Section: database
+Priority: optional
+Architecture: amd64
+Depends: adduser, libc6 (>= 2.34), libgmp10, libgcc-s1
+Installed-Size: @SIZE@
+Maintainer: chuana <chunana@users.noreply.github.com>
+Homepage: https://github.com/TheBadRoger/ChuSQL
+Description: SQL database with a Haskell query engine and a Rust storage layer
+ This package installs the command line client, TCP server and bootstrap tool.
+ Data lives in /var/lib/chusql, logs in /var/log/chusql and configuration in
+ /etc/chusql/settings.toml.

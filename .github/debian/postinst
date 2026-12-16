@@ -1,0 +1,79 @@
+#!/bin/sh
+set -eu
+
+# 首次安装初始化系统目录，升级沿用已有数据和凭据。
+
+config=/etc/chusql/settings.toml
+data_dir=/var/lib/chusql
+log_dir=/var/log/chusql
+password_file=/etc/chusql/admin-password
+
+# 建服务账户与组（已存在就跳过）。
+create_account() {
+    getent group chusql >/dev/null 2>&1 || addgroup --system chusql >/dev/null
+    getent passwd chusql >/dev/null 2>&1 ||
+        adduser --system --ingroup chusql --home "$data_dir" --no-create-home --shell /usr/sbin/nologin chusql >/dev/null
+}
+
+# 建数据、日志与配置目录并交回服务账户。
+prepare_dirs() {
+    mkdir -p "$data_dir" "$log_dir" "$(dirname "$config")"
+    chown chusql:chusql "$data_dir" "$log_dir"
+    chmod 0750 "$data_dir" "$log_dir"
+    chown root:chusql "$config"
+    chmod 0660 "$config"
+}
+
+# 生成随机管理员口令。
+generate_password() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 12
+    else
+        head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24
+        printf '\n'
+    fi
+}
+
+# 首次安装时建立系统目录与 root 管理员。
+bootstrap_once() {
+    [ -f "$data_dir/system/catalog.json" ] && return 0
+    password=''
+    if [ -s "$password_file" ]; then
+        password=$(cat "$password_file")
+    fi
+    if [ -z "$password" ]; then
+        password=$(generate_password)
+        printf '%s\n' "$password" > "$password_file"
+        chmod 0600 "$password_file"
+    fi
+    printf '%s\n' "$password" | /usr/lib/chusql/bin/csql-bootstrap --config "$config" --user root --password-stdin
+    chown -R chusql:chusql "$data_dir"
+}
+
+# 在 systemd 运行时启用并启动服务。
+start_service() {
+    [ -d /run/systemd/system ] || {
+        echo 'ChuSQL: systemd is not running; start chusql-server.service manually' >&2
+        return 0
+    }
+    systemctl daemon-reload
+    systemctl enable chusql-server.service >/dev/null
+    if ! systemctl restart chusql-server.service; then
+        echo 'ChuSQL: the service did not start; run journalctl -u chusql-server.service' >&2
+        return 0
+    fi
+}
+
+case "${1:-configure}" in
+    configure)
+        create_account
+        prepare_dirs
+        bootstrap_once
+        start_service
+        if [ -s "$password_file" ]; then
+            echo "ChuSQL: administrator 'root' is ready."
+            echo "  password: stored in $password_file (mode 0600)"
+            echo "  change it with ALTER USER root PASSWORD '...', then delete that file"
+        fi
+        ;;
+esac

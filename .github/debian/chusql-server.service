@@ -1,0 +1,18 @@
+# 由 systemd 管理系统级数据库服务。
+[Unit]
+Description=ChuSQL database server
+After=network.target
+
+[Service]
+Type=simple
+User=chusql
+Group=chusql
+WorkingDirectory=/usr/lib/chusql
+ExecStart=/usr/lib/chusql/bin/chusql-server --config /etc/chusql/settings.toml --user root
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

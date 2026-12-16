@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+# purge 时删除数据、日志、配置与账户。
+case "${1:-remove}" in
+    purge)
+        rm -rf /var/lib/chusql /var/log/chusql
+        rm -f /etc/chusql/admin-password
+        rmdir /etc/chusql 2>/dev/null || true
+        if getent passwd chusql >/dev/null 2>&1; then
+            deluser --system chusql 2>/dev/null || true
+        fi
+        if getent group chusql >/dev/null 2>&1; then
+            delgroup chusql 2>/dev/null || true
+        fi
+        ;;
+esac

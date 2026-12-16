@@ -1,21 +1,4 @@
-# 发版流水线：构建 Windows 与 Linux 安装包，验证后上传 Release。
-#
-# 资源命名（install.sh / install.ps1 按 <os>-<arch> 挑资源，见 scripts/install.sh）：
-#   chusql-linux-x86_64.tar.gz     chusql-windows-x86_64.zip
-#
-# 一个平台一个包，里面 命令行客户端与数据库服务端都在；装哪几个由包内的安装脚本
-# 当场问（非交互时用 --component / -Component 指定）。
-#
-# 装的人拿到的就是编好的二进制，不需要 GHC / Rust：
-#   curl -fsSL https://raw.githubusercontent.com/TheBadRoger/ChuSQL/main/scripts/install.sh \
-#       | sh -s -- --component cli
-# 也可下载 ChuRepo 脚本（发行包下载失败时自动回退）：
-#   curl -fsSL https://repo.chunana.cn/ChuNa7a/ChuSQL/raw/branch/main/scripts/install.sh -o install.sh
-#   sh install.sh --component cli
-# 两站发行包与源码安装入口见 docs/install.md。
-# 没有对应平台的资源时，同一个脚本可以退回本地编译：
-#   sh scripts/install.sh --component cli --from-source
-#
+# 构建并验证 Linux、Debian 和 Windows 发行包，发布到对应 Git 标签。
 name: release
 
 on:
@@ -28,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
@@ -51,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, platform: linux-x86_64 }
+          - { os: ubuntu-24.04, platform: linux-x86_64 }
           - { os: windows-latest, platform: windows-x86_64 }
     steps:
       - uses: actions/checkout@v4
@@ -69,8 +52,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             chusql-core/storage/target
-          key: ${{ runner.os }}-${{ matrix.platform }}-cargo-${{ hashFiles('chusql-core/storage/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ matrix.os }}-${{ matrix.platform }}-cargo-${{ hashFiles('chusql-core/storage/Cargo.lock') }}
+          restore-keys: ${{ matrix.os }}-${{ matrix.platform }}-cargo-
 
       - name: Haskell toolchain
         uses: haskell-actions/setup@v2
@@ -86,8 +69,8 @@ jobs:
             ~/.stack
             chusql-core/engine/.stack-work
             chusql-cli/.stack-work
-          key: ${{ runner.os }}-${{ matrix.platform }}-stack-${{ hashFiles('**/stack.yaml', '**/stack.yaml.lock') }}
-          restore-keys: ${{ runner.os }}-stack-
+          key: ${{ matrix.os }}-${{ matrix.platform }}-stack-${{ hashFiles('**/stack.yaml', '**/stack.yaml.lock') }}
+          restore-keys: ${{ matrix.os }}-${{ matrix.platform }}-stack-
 
       # ---------- 构建 ----------
       - name: build storage (Rust)
@@ -106,20 +89,96 @@ jobs:
         working-directory: chusql-bootstrap
         run: stack build --fast chusql-bootstrap:exe:csql-bootstrap
 
-      - name: package and verify (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: sh scripts/package.sh --out-dir "$PWD/dist" --platform '${{ matrix.platform }}' --version '${{ inputs.tag || github.ref_name }}' --no-build
+      - name: stage release files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cli = (stack --stack-yaml chusql-cli/stack.yaml path --local-install-root | Select-Object -Last 1).Trim()
+          $boot = (stack --stack-yaml chusql-bootstrap/stack.yaml path --local-install-root | Select-Object -Last 1).Trim()
+          $suffix = if ($IsWindows) { '.exe' } else { '' }
+          $os = if ($IsWindows) { 'windows' } else { 'linux' }
+          $lib = if ($IsWindows) { 'chusql_core_storage.dll' } else { 'libchusql_core_storage.so' }
+          New-Item -ItemType Directory -Path dist, stage/bin, stage/resources | Out-Null
+          Copy-Item "$cli/bin/csql$suffix", "$cli/bin/chusql-server$suffix", "$boot/bin/csql-bootstrap$suffix" stage/bin
+          Copy-Item "chusql-core/storage/target/release/$lib" stage/bin
+          if ($IsWindows) {
+            Get-ChildItem chusql-core/storage/target/release/*.dll -Exclude 'chusql*' | Copy-Item -Destination stage/bin
+          }
+          Copy-Item "resources/settings.toml.$os", resources/settings.low-performance.toml stage/resources
+          Copy-Item scripts/install.sh, scripts/install.ps1, scripts/uninstall.sh, scripts/uninstall.ps1 stage
 
-      - name: package and verify (Windows)
+      - name: package and verify Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/package.ps1 -OutDir dist -Platform '${{ matrix.platform }}' -Version '${{ inputs.tag || github.ref_name }}' -NoBuild
-      - name: build deb (Linux)
-        if: matrix.platform == 'linux-x86_64'
-        shell: bash
         run: |
-          sh scripts/package-deb.sh --package "$PWD/dist/chusql-linux-x86_64.tar.gz" --version '${{ inputs.tag || github.ref_name }}' --out-dir "$PWD/dist"
+          $zip = 'dist/chusql-windows-x86_64.zip'
+          Compress-Archive -Path stage/* -DestinationPath $zip
+          $test = Join-Path $env:RUNNER_TEMP 'install-check'
+          Expand-Archive -Path $zip -DestinationPath "$test/pkg"
+          $env:APPDATA = "$test/appdata"
+          $env:LOCALAPPDATA = "$test/local"
+          New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+          pwsh -NoProfile -File "$test/pkg/install.ps1" -Component cli -InstallDir "$test/opt" -DataDir "$test/data" -RootUser root -Password 'verify-package' -NoStart
+          if ($LASTEXITCODE) { throw "Installation failed" }
+          foreach ($file in @('opt/bin/chusql_core_storage.dll', 'opt/bin/chusql-server.exe', 'opt/bin/csql-bootstrap.exe',
+                              'opt/bin/csql.exe', 'opt/csql.cmd', 'data/system/__system_identities.db',
+                              'data/system/__system_users.db', 'data/system/__system_types.db')) {
+            if (!(Test-Path "$test/$file")) { throw "Missing $file" }
+          }
+          $catalog = Get-Content "$test/data/system/catalog.json" -Raw | ConvertFrom-Json
+          $types = $catalog.tables.__system_types
+          if (!$types.system -or $types.row_count -lt 38) { throw 'Missing system types' }
+          $dir = "$test/data".Replace('\', '/')
+          if (!(Select-String -Path "$env:APPDATA/ChuSQL/settings.toml" -SimpleMatch "data_dir = ""$dir""" -Quiet)) {
+            throw 'Unexpected data directory'
+          }
+
+      - name: get Debian metadata for manual rebuilds
+        if: runner.os == 'Linux' && inputs.tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: packaging
+          sparse-checkout: .github/debian
+
+      - name: package and verify Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${TAG#v}
+          meta=.github/debian
+          if [[ -d packaging/.github/debian ]]; then meta=packaging/.github/debian; fi
+          limit=$(sed -n 's/^Depends: .*libc6 (>= \([0-9.]*\)).*/\1/p' "$meta/control")
+          test -n "$limit"
+          for file in stage/bin/*; do
+            need=$(objdump -T "$file" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            echo "$file requires $need (limit GLIBC_$limit)"
+            dpkg --compare-versions "${need#GLIBC_}" le "$limit"
+          done
+          chmod +x stage/*.sh stage/bin/*
+          tar -czf dist/chusql-linux-x86_64.tar.gz -C stage .
+          root="$RUNNER_TEMP/deb"
+          mkdir -p "$root"/{DEBIAN,etc/chusql,usr/{bin,lib/{chusql,systemd/system},share/{doc/chusql,chusql}}}
+          cp -r stage/bin "$root/usr/lib/chusql/"
+          for exe in csql csql-bootstrap chusql-server; do
+            ln -s "../lib/chusql/bin/$exe" "$root/usr/bin/$exe"
+          done
+          sed -e 's|@DATA_DIR@|/var/lib/chusql|g' -e 's|@LOG_DIR@|/var/log/chusql|g' \
+            stage/resources/settings.toml.linux > "$root/etc/chusql/settings.toml"
+          cp stage/resources/settings.low-performance.toml "$root/usr/share/chusql/"
+          cp "$meta/chusql-server.service" "$root/usr/lib/systemd/system/"
+          cp LICENSE "$root/usr/share/doc/chusql/copyright"
+          install -m 755 "$meta"/{postinst,prerm,postrm} "$root/DEBIAN/"
+          printf '/etc/chusql/settings.toml\n' > "$root/DEBIAN/conffiles"
+          size=$(du -sk "$root/usr" | cut -f1)
+          sed "s/@VERSION@/$version/;s/@SIZE@/$size/" "$meta/control" > "$root/DEBIAN/control"
+          deb="dist/chusql_${version}_amd64.deb"
+          dpkg-deb --root-owner-group --build "$root" "$deb"
+          python3 "$meta/check.py" "$deb" "$version"
 
       - name: checksum
         shell: pwsh
@@ -129,6 +188,10 @@ jobs:
             "$hash  $($_.Name)" | Set-Content -NoNewline "$($_.FullName).sha256"
             Write-Host "$($_.Name)  $hash"
           }
+
+      - name: check Linux install, update and removal
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-linux-lifecycle.py dist/chusql-linux-x86_64.tar.gz
 
       - name: upload
         uses: actions/upload-artifact@v4
@@ -144,6 +207,8 @@ jobs:
   publish:
     name: publish release
     needs: [build, validate]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
