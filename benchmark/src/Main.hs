@@ -275,9 +275,6 @@ runScenarios bench u o = do
     putStrLn "\n[secondary index: falls back to scan, then uses the index once built]"
     _ <- benchSqlOnce bench "CREATE TABLE items" "CREATE TABLE items (id int, code int)"
     let itemGroups = chunked 100 o
-        itemSql ids =
-            "INSERT INTO items (id, code) VALUES "
-                ++ intercalate ", " [printf "(%d, %d)" i (i * 7 + 1) | i <- ids]
     (it, itemErrs) <- runBatch bench (map itemSql itemGroups)
     case itemErrs of
         [] -> pure ()
@@ -492,6 +489,13 @@ main :: IO ()
 main = do
     hSetBuffering stdout LineBuffering
     args <- getArgs
+    case args of
+        "--items" : options -> itemsBenchmark options
+        _ -> fullBenchmark args
+
+-- | 常规查询与压力基准
+fullBenchmark :: [String] -> IO ()
+fullBenchmark args = do
     unless (length args <= 2) (ioError (userError "usage: benchmark4csql [users=10000] [orders=50000]"))
     let values = take 2 (args ++ drop (length args) ["10000", "50000"])
     sizes <- mapM positiveSize values
@@ -513,6 +517,47 @@ main = do
         )
         stopBench
         (\bench -> runScenarios bench u o)
+
+-- | 两列整数，所有写入对照使用相同的数据
+itemSql :: [Int] -> String
+itemSql ids =
+    "INSERT INTO items (id, code) VALUES "
+        ++ intercalate ", " [printf "(%d, %d)" i (i * 7 + 1) | i <- ids]
+
+-- | 单独对照批量追加、逐条提交和单事务
+itemsBenchmark :: [String] -> IO ()
+itemsBenchmark [count, mode, initial, index]
+    | Just n <- readMaybe count, n > 0
+    , Just seed <- readMaybe initial, seed >= 0
+    , Just size <- if mode == "txn" then Just 1 else readMaybe mode, size > 0
+    , index `elem` ["plain", "indexed"] =
+        bracket startBench stopBench $ \bench -> do
+            let run = void . runSql bench
+                transaction = mode == "txn"
+                groups = map (map (+ seed)) (chunked size n)
+            run "CREATE TABLE items (id int, code int)"
+            when (index == "indexed") (run "CREATE INDEX ON items (code)")
+            mapM_ (run . itemSql) (chunked 500 seed)
+            checkCount bench "items" seed
+            (build, sqls) <- measure (mapM (evaluate . T.pack . itemSql) groups)
+            -- | 预先生成严格文本，只计请求到响应的耗时
+            let request sql = do
+                    result <- runStatement (bSession bench) sql
+                    either (ioError . userError . T.unpack) (const (pure ())) result
+            (total, (times, commit)) <- measure $ do
+                when transaction (run "BEGIN")
+                times <- mapM (fmap fst . measure . request) sqls
+                commit <- if transaction then fst <$> measure (run "COMMIT") else pure 0
+                pure (times, commit)
+            printf "ITEMS rows=%d batch=%s seed=%d index=%s build_ms=%.3f total_ms=%.3f rows_s=%.2f commit_ms=%.3f\n"
+                n mode seed index build total (fromIntegral n * 1000 / total) commit
+            latencies "items_insert" size times
+            latencies "items_first10" size (take 10 times)
+            latencies "items_last10" size (take 10 (reverse times))
+            checkCount bench "items" (seed + n)
+            sampleQuery bench "items_lookup" ("SELECT code FROM items WHERE id = " ++ show (seed + n)) 1
+            putStrLn "ITEMS_OK"
+itemsBenchmark _ = ioError (userError "usage: benchmark4csql --items ROWS BATCH|txn SEED plain|indexed")
 
 -- | 校验压力规模是至少一百的整数
 positiveSize :: String -> IO Int

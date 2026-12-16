@@ -39,6 +39,22 @@ stack exec -- benchmark4csql 10000 50000
 
 程序核对查询行数、点查结果、批量写入和回滚结果。确认进程正常退出，输出中有 `PRESSURE_OK` 和 `BENCHMARK_OK`，且没有 SQL 失败信息。
 
+## 单独测量批量写入
+
+构建完成后，在 `benchmark/` 目录运行以下命令。每次运行都会新建临时数据库和两列整数表 `items(id, code)`。前两条命令比较写入 5 万行时每批提交 100 行和 500 行的耗时。后三条命令在已有 1,000 行且 `code` 有索引的表上，比较写入同样 200 行的三种方式。
+
+```bash
+stack exec -- benchmark4csql --items 50000 100 0 plain
+stack exec -- benchmark4csql --items 50000 500 0 plain
+stack exec -- benchmark4csql --items 200 1 1000 indexed
+stack exec -- benchmark4csql --items 200 txn 1000 indexed
+stack exec -- benchmark4csql --items 200 200 1000 indexed
+```
+
+`--items` 后依次填写新增行数、每批行数、预先写入的行数和索引模式。每批用一条语句独立提交。把每批行数换成 `txn`，程序会在一个事务里逐条写入，最后统一提交。`plain` 保留内建索引，`indexed` 额外为 `code` 建立索引。
+
+`build_ms` 是生成 SQL 文本的耗时。`total_ms` 只计写入请求和提交，不含建表、预填数据和生成 SQL 的时间。`items_insert` 统计每条 INSERT 的延迟，`items_first10` 和 `items_last10` 分别取开头和结尾最多 10 条。在 `txn` 模式下，最后一次提交的耗时单列在 `commit_ms` 中。程序核对总行数和末行点查命中数后输出 `ITEMS_OK`。
+
 ## 测量条件
 
 - 2026-12-16，Debian 13（WSL2），数据目录位于 ext4。

@@ -121,7 +121,27 @@ bindWrite db statement = case statement of
 writeSlice :: Database -> Statement -> Maybe (String, SnapshotSlice, Maybe [String])
 writeSlice db statement = do
     BoundWrite catalog [_] action <- either (const Nothing) Just (bindWrite db statement)
-    actionSlice catalog action
+    case action of
+        InsertAction _ _ values | any (any hasSubquery) values -> Nothing
+        InsertAction name (InsertPlan _ _ Nothing _ (ConstraintPlan _ _ [])) _ ->
+            -- 只取结构，保留事务的读依赖和快照校验。
+            pure (name, SnapshotSlice Nothing (Just 0), Nothing)
+        InsertAction name plan values -> do
+            (ids, _) <- insertKeys plan values
+            pure (name, SnapshotKeys ids, Nothing)
+        _ -> actionSlice catalog action
+
+-- | 只需核对整数 id 时按最终赋值提取候选键
+insertKeys :: InsertPlan -> [[Expr]] -> Maybe ([Int], [Row])
+insertKeys plan@(InsertPlan _ _ Nothing _ (ConstraintPlan _ _ [("id", _)])) values = do
+    rows <- either (const Nothing) Just (buildRows plan [] values)
+    ids <- traverse (lookup "id" >=> asKey) rows
+    pure (ids, rows)
+  where
+    -- | 候选键必须能按整数精确查找
+    asKey (VInt key) = Just key
+    asKey _ = Nothing
+insertKeys _ _ = Nothing
 
 -- | 整数主键外键树只需补读新引用和删除分支
 foreignSlice :: Database -> Statement -> Maybe (String, SnapshotSlice, [Int])
@@ -129,13 +149,11 @@ foreignSlice db statement = do
     BoundWrite catalog dependencies action <- either (const Nothing) Just (bindWrite db statement)
     guard (all supported dependencies && null (domainDependencies catalog (map fst dependencies)))
     case action of
-        InsertAction name plan@(InsertPlan _ _ Nothing _ (ConstraintPlan _ _ unique)) values
-            | [("id", _)] <- unique -> do
-                rows <- either (const Nothing) Just (buildRows plan [] values)
-                ids <- traverse (lookup "id" >=> asKey) rows
-                table <- lookup name catalog
-                let parents = [key | (field, column) <- tableCols table, isJust (columnReference column), row <- rows, Just (VInt key) <- [lookup field row]]
-                Just (name, SnapshotKeys ids, parents)
+        InsertAction name plan values -> do
+            (ids, rows) <- insertKeys plan values
+            table <- lookup name catalog
+            let parents = [key | (field, column) <- tableCols table, isJust (columnReference column), row <- rows, Just (VInt key) <- [lookup field row]]
+            Just (name, SnapshotKeys ids, parents)
         _ -> do
             (name, spec, _) <- actionSlice catalog action
             parents <- case action of
@@ -156,9 +174,6 @@ foreignSlice db statement = do
     literal (LitInt key) = Just [key]
     literal LitNull = Just []
     literal _ = Nothing
-    -- | 主键必须可按整数精确查找
-    asKey (VInt key) = Just key
-    asKey _ = Nothing
 
 -- | 提取单表修改的筛选条件和所需列
 actionSlice :: Database -> WriteAction -> Maybe (String, SnapshotSlice, Maybe [String])

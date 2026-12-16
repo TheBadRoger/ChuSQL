@@ -469,7 +469,7 @@ spec = do
         it "rejects restored-schema races at the actual INSERT UPDATE DELETE and ALTER write" $ do
             mapM_
                 ( \(method, sql) -> withTestSession $ \srv -> withServerEnv srv $ do
-                    runIPCStorage (createTable "write_race" [("id", TInt), ("qty", TInt)]) `shouldReturn` Right ()
+                    runIPCStorage (createTable "write_race" [("id", (plainColumn CInt){columnUnique = True}), ("qty", TInt)]) `shouldReturn` Right ()
                     runIPCStorage (insert "write_race" [("id", VInt 1), ("qty", VInt 5)]) `shouldReturn` Right ()
                     closeConnection
                     Right link <- localStorageLink (Just (dataDir srv ++ ".toml"))
@@ -481,9 +481,9 @@ spec = do
                                         && BSC.pack ("\"method\":\"" ++ method ++ "\"") `BS.isInfixOf` payload
                                     )
                                     $ do
-                                        added <- slRequest link (BSC.pack "{\"method\":\"replace_schema\",\"database\":\"ipctest\",\"table\":\"write_race\",\"columns\":[{\"name\":\"id\",\"ty\":\"int\"},{\"name\":\"qty\",\"ty\":\"int\"},{\"name\":\"extra\",\"ty\":\"str\"}],\"rows\":[{\"id\":1,\"qty\":5,\"extra\":\"x\"}]}")
+                                        added <- slRequest link (BSC.pack "{\"method\":\"replace_schema\",\"database\":\"ipctest\",\"table\":\"write_race\",\"columns\":[{\"name\":\"id\",\"ty\":\"int\",\"unique\":true},{\"name\":\"qty\",\"ty\":\"int\"},{\"name\":\"extra\",\"ty\":\"str\"}],\"rows\":[{\"id\":1,\"qty\":5,\"extra\":\"x\"}]}")
                                         added `shouldSatisfy` either (const False) (BS.isInfixOf (BSC.pack "ok"))
-                                        restored <- slRequest link (BSC.pack "{\"method\":\"replace_schema\",\"database\":\"ipctest\",\"table\":\"write_race\",\"columns\":[{\"name\":\"id\",\"ty\":\"int\"},{\"name\":\"qty\",\"ty\":\"int\"}],\"rows\":[{\"id\":1,\"qty\":5}]}")
+                                        restored <- slRequest link (BSC.pack "{\"method\":\"replace_schema\",\"database\":\"ipctest\",\"table\":\"write_race\",\"columns\":[{\"name\":\"id\",\"ty\":\"int\",\"unique\":true},{\"name\":\"qty\",\"ty\":\"int\"}],\"rows\":[{\"id\":1,\"qty\":5}]}")
                                         restored `shouldSatisfy` either (const False) (BS.isInfixOf (BSC.pack "ok"))
                                 slRequest link payload
                             }

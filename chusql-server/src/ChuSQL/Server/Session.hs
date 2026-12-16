@@ -786,6 +786,8 @@ loadTransaction session statement transaction = case txToken transaction of
             wanted = related ++ domainDependencies base related
             partial = txPartial transaction
             write = case statement of
+                -- 单行写入沿用完整快照，避免提交后点查的尾延迟升高。
+                Insert _ _ (_ : _ : _) -> Engine.writeSlice base statement
                 Update{} -> Engine.writeSlice base statement
                 Delete{} -> Engine.writeSlice base statement
                 _ -> Nothing
@@ -959,7 +961,8 @@ stageMvcc session transaction = case txToken transaction of
               where
                 rows = tableRows table
                 prior = maybe [] tableRows (lookup name (txBase transaction))
-                -- | 普通列筛选可能只命中同一 id 的部分行
+                -- | 零行快照只追加，普通列筛选仍按行合并
+                keysFor (SnapshotSlice Nothing (Just 0)) = Just []
                 keysFor (SnapshotSlice (Just (SnapshotRange "id" _ _)) _) = mapM rowKey prior
                 keysFor SnapshotKeys{} = mapM rowKey prior
                 keysFor _ = Nothing

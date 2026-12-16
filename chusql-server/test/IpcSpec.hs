@@ -684,6 +684,57 @@ ipcConcurrencySpec = describe "server backend on the real storage" $ do
         (qrRows <$> mustSql session "SELECT id, code, qty, total FROM items")
             `shouldReturn` [[VInt 2, VInt 10, VInt 2, VInt 0], [VInt 1, VInt 20, VInt 4, VInt 5]]
 
+    it "stages only appended rows and rechecks competing keys at commit" $ withIpcStorage $ do
+        base <- ipcBackend
+        mustRun (beStatement base "CREATE DATABASE alpha")
+        let alpha = beWithDatabase base "alpha"
+        settings <- tempSettingsPath "append"
+        transfers <- newIORef []
+        writer <- newSession (trackTransfers transfers alpha) "root" settings
+        other <- newSession alpha "root" settings
+        let run = void . mustSql writer
+            -- | 确认旧快照、补读和回滚后的行序
+            ids = qrRows <$> mustSql writer "SELECT id FROM items"
+        run "USE alpha"
+        _ <- mustSql other "USE alpha"
+        run "CREATE TABLE plain_items (id INT, code INT)"
+        run "INSERT INTO plain_items (id,code) VALUES (3,7)"
+        writeIORef transfers []
+        run "INSERT INTO plain_items (id,code) VALUES (4,8),(5,9)"
+        readIORef transfers `shouldReturn` [[], replicate 2 ["code","id"]]
+        runStatementCoded writer "INSERT INTO plain_items (id,code) VALUES (6,10),(3,9)" >>= (`shouldSatisfy` isLeft)
+        (qrRows <$> mustSql writer "SELECT id FROM plain_items") `shouldReturn` [[VInt n] | n <- [3,4,5]]
+        run "CREATE TABLE items (id INT PRIMARY KEY, code INT)"
+        run "CREATE INDEX ON items (code)"
+        run "INSERT INTO items (id,code) VALUES (3,7),(1,7)"
+        writeIORef transfers []
+        run "INSERT INTO items (id,code) VALUES (4,7),(2,8)"
+        readIORef transfers `shouldReturn` [[], replicate 2 ["code","id"]]
+        forM_ ["(5,8),(5,9)", "(5,8),(3,9)"] $ \values -> do
+            denied <- runStatementCoded writer ("INSERT INTO items (id,code) VALUES " <> values)
+            failureMessage denied `shouldSatisfy` T.isInfixOf "UNIQUE"
+        let initial = [[VInt n] | n <- [3,1,4,2]]
+        run "BEGIN"
+        _ <- mustSql other "INSERT INTO items (id,code) VALUES (5,9)"
+        run "INSERT INTO items (id,code) VALUES (5,8),(6,8)"
+        failureCode <$> runStatementCoded writer "COMMIT" `shouldReturn` "serialization_failure"
+        ids `shouldReturn` (initial ++ [[VInt 5],[VInt 6]])
+        run "ROLLBACK"
+        (qrRows <$> mustSql writer "SELECT id FROM items WHERE code=9") `shouldReturn` [[VInt 5]]
+        ids `shouldReturn` (initial ++ [[VInt 5]])
+        run "CREATE TABLE logs (k INT)"
+        run "INSERT INTO logs (k) VALUES (7),(7)"
+        writeIORef transfers []
+        run "INSERT INTO logs (k) VALUES (7),(8)"
+        readIORef transfers `shouldReturn` [[], replicate 2 ["k"]]
+        run "BEGIN"
+        run "SAVEPOINT saved"
+        run "INSERT INTO logs (k) VALUES (8),(9)"
+        (qrRows <$> mustSql writer "SELECT k FROM logs") `shouldReturn` [[VInt n] | n <- [7,7,7,8,8,9]]
+        run "ROLLBACK TO saved"
+        run "COMMIT"
+        (qrRows <$> mustSql writer "SELECT k FROM logs") `shouldReturn` [[VInt n] | n <- [7,7,7,8]]
+
     it "stages only matching rows and columns for ranges, id lists and duplicate unkeyed rows" $ withIpcStorage $ do
         base <- ipcBackend
         mustRun (beStatement base "CREATE DATABASE alpha")
